@@ -101,7 +101,10 @@ ZstdNet 现在可以**内置**正版账号验证：在登录阶段用一条自�
 - 配置项 `premium_verification`（`config/zstdnet-server.properties`）默认 `auto`：**跟随 `server.properties` 的 `online-mode`**。也就是说，你照常把想要正版验证的服设成 `online-mode=true` 即可——ZstdNet 会自动开启内置验证，并在运行时把后端切到离线以保住压缩（**不改你磁盘上的 `online-mode`**）。`on`/`off` 可手动强制。
 - `premium_verification_mode`：`lenient`（默认，正版玩家拿真实 UUID、其余离线进服）/ `strict`（仅允许正版）。
 - 也支持对接 authlib-injector / 自建 Yggdrasil（`premium_session_server` 支持逗号分隔多个基址，按序核验；服务端挂了 authlib-injector 时会自动探测皮肤站地址，LittleSkin / LinkSkin 等零配置可用）。
-- 正版身份保护（`premium_uuid_guard`，默认开）：曾正版进服的玩家名若本次验证不通过（如启动器会话过期），会被拒绝并提示「请重新登录启动器」，而不是静默以离线 UUID 进服导致背包/进度「丢失」。
+- 正版身份保护（`premium_uuid_guard`，默认开）：曾正版进服的玩家名若本次验证不通过（如启动器会话过期），会被拒绝并提示「请重新登录启动器」（ZN-A04），而不是静默以离线 UUID 进服导致背包/进度「丢失」。
+  - 自助解除（`premium_uuid_guard_self_service`，默认开）：拒绝界面会出现「改用离线身份进入（全新档案）」按钮，点击即重连，服务端把该名从 `config/zstdnet-premium-players.properties` 删除并以**离线 UUID**放行——这是全新档案，原正版存档的背包/进度**不会**带过来（离线账号永远不允许复用正版 UUID，否则谁输入这个名字都能拿走背包）。仍拥有正版账号的玩家应改为在启动器重新登录（数据保留）。
+  - 服主注意：按钮人人可点，冒名者也能用这个名字以全新离线档案进服（拿不到原存档）；设 `premium_uuid_guard_self_service=false` 恢复旧行为（只有管理员能删除名单条目）。mod 服与 Velocity 插件均支持。
+- 拒绝时写明真实原因：ZN-A03「账号未通过正版验证」（strict 模式，附重新登录 / 离线账号 / 皮肤站不对等说明）、ZN-A02「无法连接会话服务器」（服务器侧问题，不是你的账号）。客户端也不再吞掉启动器 `joinServer` 的报错（会话无效 / 过期等），会记 WARN 日志并显示在断开界面。
 - 与 LuckPerms 等权限系统兼容：正版换档已提前到权限系统读取登录 UUID <b>之前</b>完成，正版玩家进服不会再因 UUID 时序冲突被误踢「无效的玩家数据」（此前混合端如 Arclight + LuckPerms + 外置登录会触发）。**Forge / NeoForge / Fabric 各加载器均已覆盖**（Fabric 走 mixin 门控，其余走 coremod）。
 
 > **全部模组加载器已内置该功能**：Fabric、Forge、NeoForge（1.18.2 ~ 26.3，详见仓库 `PREMIUM_VERIFICATION.md`）。**Bukkit/Spigot 插件端暂不支持**（独立代理无法挂钩 MC 登录），插件端请仍把后端设 `online-mode=false`（如需保留正版身份可搭配 [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid)）。**Velocity 插件支持**（挂钩的是 Velocity 自己的登录流程，见下方「[Velocity 代理端（群组服）](#velocity-代理端群组服)」）。ZstdNet 不会在无法验证的加载器上擅自把后端改成离线。
@@ -140,6 +143,14 @@ auto_takeover=true
 **语音模组也零配置（mod 服）**：整合包带 Simple Voice Chat / Plasmo Voice 时，ZstdNet 会自动扫描 `config/voicechat/`、`config/plasmovoice/`，找出语音监听的独立 UDP 端口（SVC 默认 24454），玩家进服时把端口下发给客户端 mod，客户端自动在本机为这些端口开监听——服主无需手填任何端口。默认 `tunnel` 模式下**语音也复用入口端口这一个口**，不必单独放行语音端口（FRP / 内网穿透也只穿一个口即可）；如需让语音直连真实端口可改 `voice_transport=bridge`（那样要单独放行该 UDP 端口）。自动探测覆盖不到的冷门 UDP 模组，用 `extra_udp_ports` 手动补端口。语音流量本身不压缩、只做原样转发。完整说明与已知边界（`voice_host` / `[host.public].ip` 非默认会绕过等）见下方常见问题「[Simple Voice Chat / Plasmo Voice 这类语音模组能不能用](#simple-voice-chat--plasmo-voice-这类语音模组能不能用)」，零基础图文步骤见[语音 mod 使用指南](docs/voice.zh-CN.md)。
 
 默认推荐直接使用 `auto_takeover=true`。这样模组会在启动时读取 `server.properties` 里的 `server-port`，把它作为公网入口 `listen`，再自动把后端 Minecraft 挪到另一个本地空闲端口 `target`，服主通常不需要再手动填写端口。
+
+**启动 / 关服 / 卡死时如实提示**，而不是被误报成「没装 ZstdNet」：
+
+- `startup_notice=true`（默认）：配置文件已存在且 `enabled=true` 时，ZstdNet 在模组初始化阶段（远早于加载世界）就打开入口端口（`auto_takeover` 时即 `server-port`）。启动完成前进服会看到「服务器正在启动（已用 x，上次启动用时约 y）」（ZN-S01），服务器列表显示红字「启动中」和已用时间；关服过程中端口保持打开，玩家看到「服务器正在关闭或重启」（ZN-S03）。上次启动用时记在 `config/zstdnet-state.properties`。设 `false` 恢复旧行为。
+- `freeze_notice_after=10s`（`0` 关闭）：登录迟迟得不到后端回应、且主线程超过这么久没有 tick 时，赶在客户端自己超时前告诉玩家「服务器主线程已 N 秒没有响应」（ZN-S02，列表显示「卡顿中」）。只在后端确实不回应时才说，不会挡住正常登录。
+- 后端游戏服务器拒绝连接时，玩家看到「游戏服务器没有在运行」及具体原因（ZN-S04，列表显示「离线」）。
+
+全部提示与错误码见「[断开界面上的提示与错误码](#断开界面上的提示与错误码)」。
 
 ## 插件端 / 混合端（Bukkit / Spigot / Paper / Arclight / Mohist）
 
@@ -187,7 +198,9 @@ auto_takeover=true
 
 **真实 IP 自动还原**：代理是从本机回环连后端的，所以经代理进来的玩家本来会在进服日志、`/ban-ip`、连接节流以及各类按 IP 风控的插件里统统显示成 `127.0.0.1`。插件端已用与 mod 版相同的思路解决：代理转发登录握手时给 host 打上玩家真实地址标记，插件在连接的第一帧读出该标记、**剥掉**（不让后端看见）并把这条连接的地址改回真实地址。默认开启；不想要就在 `zstdnet-server.properties` 里设 `real_ip_forwarding=false`。标记只在「连接来自回环地址」时才采信，因此原版玩家直连 `server-port` 这条路径既不会被解析、也伪造不了 IP。若某些特殊内核上注入失败，日志里只会出现一条 `WARN`，代理本身照常工作。（Velocity 插件同样默认自动还原真实 IP，见下方「[Velocity 代理端（群组服）](#velocity-代理端群组服)」。）
 
-> 若 ZstdNet 前面还有 frp / 反代，那么 ZstdNet 自己看到的就已经是 frpc 的地址了，此时仍需按下文「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」配置 `trust_proxy_protocol=true` + `trusted_proxy_ips`，并在 frp 侧开启 PROXY protocol v2。
+> 若 ZstdNet 前面还有 frp / 反代，那么 ZstdNet 自己看到的就已经是 frpc 的地址了，此时按下文「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」配置 `proxy_protocol`（新配置默认 `optional`）+ `trusted_proxy_ips`，并在 frp 侧开启 PROXY protocol。ZstdNet 入口端口前**不再需要** HAProxyDetector 之类的插件，真实 IP 仍由 ZstdNet 自己的转发带到后端。
+
+**启动 / 关服提示**：插件以 `load: STARTUP` 加载，世界加载期间代理端口就已在监听并回答「服务器正在启动」（ZN-S01），`ServerLoadEvent` 后切换为正常转发（真实 IP 还原也在此时挂上）。Paper 整服关闭过程中端口继续回答「正在关闭」（ZN-S03）；插件重载则立即释放端口。`startup_notice` / `freeze_notice_after` 与 mod 服含义相同（见「[专用服怎么配置](#专用服怎么配置)」）。
 
 ## Velocity 代理端（群组服）
 
@@ -220,13 +233,13 @@ auto_takeover=true
 
 **以下几件事自动处理，无需改 `velocity.toml`**：
 
-- **真实 IP**：默认 `real_ip_forwarding=true`，Velocity 看到的就是玩家真实 IP（封禁、日志、限流都正常），子服也会经 Velocity 自身的玩家信息转发拿到真实 IP；`velocity.toml` 开了 `haproxy-protocol = true` 也照常可用。标记只信任本机连接，无法伪造。ZstdNet 前面还有 frp 时，规则不变：按「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」配 `trust_proxy_protocol` + `trusted_proxy_ips`。
+- **真实 IP**：默认 `real_ip_forwarding=true`，Velocity 看到的就是玩家真实 IP（封禁、日志、限流都正常），子服也会经 Velocity 自身的玩家信息转发拿到真实 IP；`velocity.toml` 开了 `haproxy-protocol = true` 也照常可用。标记只信任本机连接，无法伪造。ZstdNet 前面还有 frp 时，规则不变：按「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」配 `proxy_protocol` + `trusted_proxy_ips`。
 - **压缩**：插件**只对经 ZstdNet 进来的连接**关闭 Velocity 自带的 zlib 压缩（否则 ZSTD 叠在 zlib 上几乎没有收益）；原版玩家照旧使用 Velocity 的 `compression-threshold`。
-- **正版验证**：Velocity 设了 `online-mode=true` 时，经 ZstdNet 进来的连接会跳过 Velocity 的 AES 加密握手（加密后就无法压缩），改用 ZstdNet 内置正版验证：`premium_verification=auto` 跟随 Velocity 的 `online-mode`，`premium_verification_mode`、`premium_session_server`、`premium_uuid_guard`、`premium_pass_real_ip` 与 mod 版含义相同（见上文「[内置正版验证](#内置正版验证无需额外装-mod)」）。能完成验证的客户端：Forge 1.18.2 / 1.19.2 / 1.20.1 与 NeoForge 1.20.1 / 1.21.1（1.4.2-m1 起）、各 Fabric 版本、NeoForge 1.21.11 / 26.x（1.4.2-m2.9 起）；答不上验证请求的客户端（更早的版本、启动器离线会话）按 `premium_verification_mode` 处理（`lenient` 回落离线 UUID，`strict` 拒绝；曾正版进服的名字受 `premium_uuid_guard` 保护）。Forge 1.16.5 客户端不支持带外验证，会照常走 Velocity 自身的正版验证（加密；插件此时保留 Velocity 的 zlib 压缩，只是 ZSTD 没有额外收益）。直连 Velocity 的原版玩家仍走 Velocity 常规的正版验证。
+- **正版验证**：Velocity 设了 `online-mode=true` 时，经 ZstdNet 进来的连接会跳过 Velocity 的 AES 加密握手（加密后就无法压缩），改用 ZstdNet 内置正版验证：`premium_verification=auto` 跟随 Velocity 的 `online-mode`，`premium_verification_mode`、`premium_session_server`、`premium_uuid_guard`（含 `premium_uuid_guard_self_service` 自助按钮）、`premium_pass_real_ip` 与 mod 版含义相同（见上文「[内置正版验证](#内置正版验证无需额外装-mod)」）。能完成验证的客户端：Forge 1.18.2 / 1.19.2 / 1.20.1 与 NeoForge 1.20.1 / 1.21.1（1.4.2-m1 起）、各 Fabric 版本、NeoForge 1.21.11 / 26.x（1.4.2-m2.9 起）；答不上验证请求的客户端（更早的版本、启动器离线会话）按 `premium_verification_mode` 处理（`lenient` 回落离线 UUID，`strict` 拒绝；曾正版进服的名字受 `premium_uuid_guard` 保护）。Forge 1.16.5 客户端不支持带外验证，会照常走 Velocity 自身的正版验证（加密；插件此时保留 Velocity 的 zlib 压缩，只是 ZSTD 没有额外收益）。直连 Velocity 的原版玩家仍走 Velocity 常规的正版验证。
 
 **客户端无需更新**即可享受压缩；客户端默认 `raw_fallback=true`，装了 mod 的玩家如果连的是 Velocity 的普通端口，也只是不压缩、照常游玩。
 
-**已知限制**：Bukkit 插件的语音端口自动下发（独立 UDP 端口探测）暂未移植到 Velocity，Velocity 上只有同端口 UDP 透传生效。子服之间切换照常由 Velocity 处理——ZstdNet 位于 Velocity 之前，切服不会被当成新连接。
+**已知限制**：Bukkit 插件的语音端口自动下发（独立 UDP 端口探测）暂未移植到 Velocity，Velocity 上只有同端口 UDP 透传生效；「服务器正在启动」/「主线程卡死」提示（`startup_notice` / `freeze_notice_after`）也不作用于 Velocity。子服之间切换照常由 Velocity 处理——ZstdNet 位于 Velocity 之前，切服不会被当成新连接。
 
 ## FRP 典型链路
 
@@ -252,30 +265,33 @@ auto_takeover=true
 
 ## 真实 IP / FRP PROXY v2 怎么选
 
-如果玩家是直接连到 zstdnet 入口端口，比如公网直连、局域网直连、虚拟局域网直连，就保持：
+前面有 FRP / 反代时，zstdnet 看到的是 frpc 的地址；要让后端看到玩家真实 IP，需要 frp 发 PROXY protocol 头（v1 文本 / v2 二进制都支持），并由 `proxy_protocol` 决定是否采信：
+
+| `proxy_protocol` | 行为 |
+|---|---|
+| `off` | 从不采信。带了头也会被剥掉，来源 IP 按 TCP 连接地址算 |
+| `optional`（**新配置默认，推荐**） | 混合模式：来自 `trusted_proxy_ips` 且带头的连接用头里的真实 IP；不带头的连接照常当直连——frp 与 Natter 打洞、局域网、公网直连可**共用同一个端口**。名单外的机器即使带头也不采信（每个 IP 只记一次日志），但不会被断开 |
+| `required` | 强制：只接受名单内且带合法头的连接，其余一律拒绝（等同旧版 `trust_proxy_protocol=true`） |
+
+玩家都是直连（公网 / 局域网 / 虚拟局域网）时，保持默认即可，zstdnet 直接从 TCP 连接里拿到玩家 IP。前面有 FRP 时：
 
 ```properties
-trust_proxy_protocol=false
-```
-
-这种情况下 zstdnet 会直接从 TCP 连接里拿到玩家 IP：公网直连看到玩家公网 IP，局域网 / 虚拟局域网直连看到玩家的内网或虚拟网 IP。
-
-只有当前面还有 FRP / 反代，并且你希望后端看到玩家真实 IP 时，才开启：
-
-```properties
-trust_proxy_protocol=true
+# 只允许经 frp 进入时可改成 required
+proxy_protocol=optional
 trusted_proxy_ips=127.0.0.1,::1,0:0:0:0:0:0:0:1
 ```
 
-同时 FRP TCP 映射需要开启 PROXY Protocol v2，例如：
+同时 FRP TCP 映射需要开启 PROXY protocol（推荐 v2，`"v1"` 也可），例如：
 
 ```toml
 transport.proxyProtocolVersion = "v2"
 ```
 
-`trusted_proxy_ips` 填的是“有资格告诉 zstdnet 玩家真实 IP 的前置代理机器 IP”，不是玩家 IP，也不是允许进服的网段。frpc 和服务端在同一台机器时保持默认即可；如果 frpc 在另一台机器，就填那台机器连接到本服务器时使用的内网 / 虚拟局域网 IP。
+`trusted_proxy_ips` 填的是“有资格告诉 zstdnet 玩家真实 IP 的前置代理机器”，不是玩家 IP，也不是允许进服的网段。支持单个 IP 与 CIDR，IPv4 / IPv6 均可（如 `127.0.0.1,::1,192.168.1.0/24`），IPv4 映射的 IPv6 地址按 IPv4 规则匹配；只认字面 IP、不解析域名，写错的条目记日志后忽略。frpc 和服务端在同一台机器时保持默认即可；如果 frpc 在另一台机器，就填那台机器连接到本服务器时使用的内网 / 虚拟局域网 IP 或网段。PROXY v2 的 LOCAL（健康检查）与 v1 的 `UNKNOWN` 按 TCP 连接地址处理。
 
-注意：`trust_proxy_protocol=true` 后，直接连 zstdnet 入口端口但不带 PROXY v2 头的连接会被拒绝，例如本机、局域网、虚拟局域网或公网直连 `listen` 端口都会进不去。这是为了防止别人伪造真实 IP。
+**从旧版升级**：`proxy_protocol` 取代了旧键 `trust_proxy_protocol`。已有配置保持原行为——`trust_proxy_protocol=true` → `required`，否则 → `off`——配置文件被重写时自动迁移为新键。只有新生成的配置默认 `optional`；老服务器想让 frp 与直连共用一个端口，手动改成 `proxy_protocol=optional` 即可。
+
+注意：`required` 下，直接连 zstdnet 入口端口但不带 PROXY 头的连接（本机、局域网、虚拟局域网或公网直连 `listen` 端口）都会被拒绝，这是为了防止别人伪造真实 IP。
 
 ## 单机 / 局域网开房
 
@@ -362,11 +378,13 @@ mc.example.com:35565
 
 如果你想确认当前到底有没有走 zstd，HUD 是最直观的判断方式。
 
+> 1.21.11 / 26.1 / 26.2 / 26.3（Fabric 与 NeoForge）上 `/zstdhud on` 只画出纯色色块、看不到文字的问题已修复（文字颜色缺少 alpha 字节）。
+
 ## 常见问题
 
 ### 为什么我进不去服务器？
 
-优先检查这些问题：
+先看断开界面上的提示：标题写的就是真实原因，底部的 `ZN-xxx` 可对照下一节「[断开界面上的提示与错误码](#断开界面上的提示与错误码)」。然后优先检查这些问题：
 
 1. 如果 `auto_takeover=true`，玩家继续填写原来 `server.properties` 里的公网端口即可；如果 `auto_takeover=false`，再确认玩家填写的是不是配置里的 `listen` 端口。
 2. FRP 或其他隧道是不是转发到了 `listen` 端口。
@@ -376,6 +394,21 @@ mc.example.com:35565
 6. 是否有其他模组拦截了登录或握手流程。
 7. 局域网场景下，请优先使用聊天框提示的 Zstd 端口；游戏端口通常可以留空，因为 ZstdNet 会自动跟随本次实际 LAN 端口。
 8. Velocity 群组服：子服上不要装 ZstdNet mod 服务端（或在子服上设 `enabled=false`），否则 Velocity 连子服会被拒绝（子服日志出现 `rejected raw login attempt`，玩家看到「当前服务器启用了 ZSTD 连接…」）。
+9. `proxy_protocol=required` 时，不带 PROXY 头的直连会被故意拒绝；frp 与直连共用一个端口请用 `optional`（见「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」）。
+
+### 断开界面上的提示与错误码
+
+ZstdNet 的提示**标题写真实原因**，「ZstdNet 诊断 · ZN-xxx」只是底部一行小字，方便报给服主。白名单、封禁、模组不匹配、登录插件等**服务器自己发起的踢出原样显示**（以前连接拆得太早偶尔会丢掉踢出原因，已修复）。
+
+- **客户端不再一律猜「没装 ZstdNet」**：只有对方确实回了非 ZstdNet 数据才提示「这个地址不是 ZstdNet 服务器」；连上后立刻被关、没收到任何数据，多半是隧道后面的服务器正在启动 / 已停止 / 刚崩溃。若这个地址最近用 ZstdNet 成功连过，还会补一句「该服务器 N 前还能用 ZstdNet 连接，多半正在启动 / 重启 / 已停止」（记录在 `config/zstdnet-known-servers.properties`）。
+- **断开界面诊断**：上一次连接走了 ZstdNet 时，原版断开界面会多 1～2 行灰字（如「ZstdNet 线路正常：断开由服务器发起，原因见上方（与 ZstdNet 无关）」、连接被重置 / 压缩数据流损坏及真实异常、启动器会话的真实报错），并有「复制诊断信息」按钮，复制完整报告发给服主即可。
+- 服务端状态提示（启动中 / 卡死 / 关闭中 / 后端没运行）见「[专用服怎么配置](#专用服怎么配置)」；正版相关见「[内置正版验证](#内置正版验证无需额外装-mod)」。
+
+| 来源 | 错误码 |
+|---|---|
+| 客户端 | `N01` 连不上（被拒绝 / 超时 / 域名解析失败）· `N02` 连上即被关闭、没收到任何数据 · `N03` 握手中途断开 · `N04` 15 秒无响应 · `C01` 不是 ZstdNet 服务器 |
+| 服务端 | `S01` 正在启动 · `S02` 主线程卡死 · `S03` 正在关闭 / 重启 · `S04` 游戏服务器没有在运行 · `F01` 连接高峰限流（lockdown）· `R01` 原版客户端连了只收 ZSTD 的端口（需安装 mod）· `C02` 压缩握手不兼容（请更新 ZstdNet） |
+| 正版验证 | `A02` 无法连接会话服务器 · `A03` 需要正版账号（strict）· `A04` 正版身份保护（断开界面可自助「改用离线身份进入」） |
 
 ### 压缩率接近 100% 是不是没生效？
 
@@ -528,6 +561,19 @@ mc.example.com:35565
 - `handshake_timeout`：入口握手读超时（默认：0，不额外限制）
   - 攻击时建议 15s-20s。设成 3s 容易把真人打成「连接中断」。不要用 `idle_timeout` 代替，那会误断正常游戏连接
 
+- `proxy_protocol`：是否采信 frp / 反代发来的 PROXY protocol 头（v1 / v2）还原真实 IP（新配置默认：optional）
+  - `off` / `optional`（混合，推荐）/ `required`（强制，等同旧版 `trust_proxy_protocol=true`），详见「[真实 IP / FRP PROXY v2 怎么选](#真实-ip--frp-proxy-v2-怎么选)」
+  - 旧键 `trust_proxy_protocol` 会自动迁移（true → required，否则 → off）
+
+- `trusted_proxy_ips`：允许转发玩家真实 IP 的前置代理机器（默认：`127.0.0.1,::1,0:0:0:0:0:0:0:1`）
+  - 逗号分隔，支持单个 IP 与 CIDR（IPv4 / IPv6），只认字面 IP、不解析域名
+
+- `startup_notice`：服务器启动 / 关闭期间提前监听入口端口，如实告诉玩家「正在启动」「正在关闭或重启」（默认：true）
+  - 设为 false 恢复旧行为
+
+- `freeze_notice_after`：主线程停滞超过这么久、且后端没回应登录时，告诉玩家「服务器主线程已 N 秒没有响应」（默认：10s）
+  - 设为 0 关闭
+
 - `stats_interval`：服务器日志显示流量统计的间隔（默认：0s，关闭统计日志）
   - 设置为正数间隔时，在控制台定时显示流量情况
 
@@ -594,6 +640,7 @@ mc.example.com:35565
     对端不会说 ZSTD（典型场景：**樱花frp / OpenFrp 等联机映射把「开放到局域网」的原版端口直接映到公网**，
     端口后面并没有 ZstdNet 服务端）→ 自动改用**原版直连**进入，进服后聊天栏提示「本次连接未压缩」
   - 探测**连不上**（服务器离线 / 地址错误）→ 仍走 ZSTD 代理，保留原有的明确报错提示
+  - 探测**被直接关闭、没收到任何数据** → 再发一次原版 status ping 判断：真是原版服 → 回退原版直连；隧道后面什么都没有 → 保持 ZSTD，显示「连上即被关闭」（ZN-N02）提示，而不是回退
   - 真挂在 frp 后面的 ZstdNet 服务器不受影响：探测能通过，照常压缩
   - 设为 `false` 恢复旧行为：强制 ZSTD，服务端没装时登录报错
 

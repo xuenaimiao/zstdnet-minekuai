@@ -32,7 +32,7 @@ online-mode=false
 - `online-mode=false`：关闭后端的正版验证（代理转发场景需要）。
 - `network-compression-threshold`：**不用管**，ZstdNet 启动时会自动接管这一项。
 
-> **想要内置正版验证（全部模组加载器已支持：Fabric + Forge + NeoForge，1.18.2 ~ 26.3）**：直接把 `online-mode=true` 即可——ZstdNet 默认 `premium_verification=auto` 会自动开启验证并在运行时把后端切到离线以保住压缩（不改你磁盘上的 `online-mode`），正版玩家保留真实 UUID/皮肤，无需再装 TrueUUID。详见仓库 `PREMIUM_VERIFICATION.md`。
+> **想要内置正版验证（全部模组加载器已支持：Fabric + Forge + NeoForge，1.18.2 ~ 26.3）**：直接把 `online-mode=true` 即可——ZstdNet 默认 `premium_verification=auto` 会自动开启验证并在运行时把后端切到离线以保住压缩（不改你磁盘上的 `online-mode`），正版玩家保留真实 UUID/皮肤，无需再装 TrueUUID。曾正版进服的名字若验证失败会被「正版身份保护」拦下（提示重新登录启动器），玩家也可在断开界面点「改用离线身份进入（全新档案）」自助解除（原存档不带过来；不想开放就设 `premium_uuid_guard_self_service=false`）。详见仓库 `PREMIUM_VERIFICATION.md`。
 >
 > 若仍想纯离线运行，把 `online-mode=false` 即可（或设 `premium_verification=off`）。**Bukkit/Spigot 插件端**暂不支持内置验证（独立代理无法挂钩 MC 登录），如需保留正版身份可在后端额外搭配 [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid) 等。**Velocity 插件**则支持（见 [D. Velocity 群组服](#d-velocity-群组服)）。
 
@@ -59,6 +59,12 @@ auto_takeover=true
 
 > 如果你前面有 FRP / 反代 / 内网穿透：确保公网入口最终转发到 ZstdNet 接管的那个端口（也就是原来的游戏端口），
 > 不要绕过它直连后端，否则就没压缩了。
+
+> **启动 / 关服时玩家看到的是真实状态**：从第二次启动起（配置文件已存在），ZstdNet 在加载世界之前就开始监听入口端口，
+> 启动完成前进服的玩家会看到「服务器正在启动（已用 x，上次启动用时约 y）」、服务器列表显示红字「启动中」；关服过程中提示
+> 「服务器正在关闭或重启」；主线程卡死超过 `freeze_notice_after`（默认 `10s`）时提示「服务器主线程已 N 秒没有响应」；
+> 后端没在运行时提示「游戏服务器没有在运行」。不再被误报成「没装 ZstdNet」。不想要启动 / 关服提示就设 `startup_notice=false`。
+> 错误码对照见 [常见问题 → 断开提示与错误码](faq.md#断开提示与错误码zn-xxx)。
 
 ### 4.（少数情况）手动模式
 
@@ -98,6 +104,9 @@ target=127.0.0.1:25565   # 你后端 Minecraft 的真实端口
 4. **告诉装了 ZstdNet 客户端的玩家**：在服务器列表里把地址填成 `你的IP:25566` 就能享受压缩。
 
 > 提示：`listen` 端口要和游戏端口不同、且没被占用；需要的话改这一行即可。插件端请保持 `auto_takeover=false`。
+
+> 插件在服务器启动早期（`load: STARTUP`）就加载：世界还在加载时，`listen` 端口已经会告诉玩家「服务器正在启动」，
+> 加载完（`ServerLoadEvent`）自动切换为正常转发。Paper 关服过程中端口继续提示「正在关闭」；单独重载插件则立即释放端口。
 
 ### 管理指令（需要 `zstdnet.admin` 权限，默认 OP 可用）
 
@@ -184,8 +193,20 @@ ZstdNet **只装在 Velocity 上**，子服什么都不用装。模型和 B. 插
 
 ## 想让后端看到玩家真实 IP（FRP / 反代）？
 
-简单说：直连 zstd 入口时本就能拿到真实 IP；前面有 FRP/反代时需要额外配置 `trust_proxy_protocol`。
-细节见仓库根目录 [`README.zh-CN.md`](../README.zh-CN.md) 的「真实 IP / FRP PROXY v2 怎么选」一节。
+简单说：直连 zstd 入口时本就能拿到真实 IP；前面有 FRP/反代时，让 frp 发 PROXY protocol 头
+（`transport.proxyProtocolVersion = "v2"`，v1 也可），ZstdNet 这边用 `proxy_protocol` + `trusted_proxy_ips`：
+
+```properties
+# off = 不采信；optional = 混合（新配置默认，推荐）；required = 只收带头的连接
+proxy_protocol=optional
+# frpc 所在机器的 IP，支持 CIDR，如 127.0.0.1,::1,192.168.1.0/24
+trusted_proxy_ips=127.0.0.1,::1,0:0:0:0:0:0:0:1
+```
+
+`optional` 下，frp 带头的连接拿到真实 IP，Natter 打洞 / 局域网 / 公网直连照常进，**可以共用同一个端口**；名单外的机器带头也不采信、
+但不会被断开。旧配置里的 `trust_proxy_protocol` 会自动迁移（`true` → `required`，否则 → `off`），想要混合模式请手动改成 `optional`。
+插件版的 ZstdNet 端口前不需要再挂 HAProxyDetector。
+细节见仓库根目录 [`README.zh-CN.md`](../README.zh-CN.md#真实-ip--frp-proxy-v2-怎么选) 的「真实 IP / FRP PROXY v2 怎么选」一节。
 
 后端那一侧（进服日志、`/ban-ip`、按 IP 风控的插件）默认就能看到真实 IP，无需配置：mod 版由 coremod/mixin
 完成，插件版与 Velocity 插件由 `real_ip_forwarding=true`（默认）完成。只有想彻底关掉时才需要改这一项。

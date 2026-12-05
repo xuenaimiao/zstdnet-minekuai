@@ -70,7 +70,10 @@ mods/velocity/zstdnet-velocity   Velocity proxy plugin (proxy-only)        JDK 1
 The **`mods/bukkit/zstdnet-bukkit`** plugin is server-side only (no mod loader). It reuses the same
 `mods/common` proxy core but, because a plugin loads *after* the MC port is bound, it cannot relocate
 the backend — it runs the proxy on a **separate listen port** (`auto_takeover=false`) and forwards to
-the local MC server. It compiles against Spigot-API (`compileOnly`) + slf4j (`compileOnly`, provided
+the local MC server. It loads at `load: STARTUP` (before worlds) so its port answers "server is starting"
+(`RUNTIME.startDuringBoot`) until `ServerLoadEvent` (`markServerReady`); `RealIpForwarding` is attached at
+that event (the MC netty listener may not exist earlier), and a plugin loaded at runtime (worlds already
+present) starts directly in the ready state. It compiles against Spigot-API (`compileOnly`) + slf4j (`compileOnly`, provided
 by Paper/Spigot at runtime), embeds the original **un-relocated** `zstd-jni` jar as a plain resource
 (`cn/tohsaka/factory/zstdnet/embedded/zstd-jni.jar`, loaded at runtime by `core/compress/ZstdCodecs` in an
 isolated `URLClassLoader` so it can't clash with a host-provided zstd-jni, e.g. Mohist's — see the bundling
@@ -218,6 +221,37 @@ Entries tagged **(common)** live once in `mods/common`; the rest are per-variant
   `ByteArrayOps` — Minecraft packet framing), `stats/TrafficStats`.
 - `proxy/AndroidZstdNativeLoader` **(common)** — loads bundled Android `.so` natives from
   `resources/zstdnet/android/<abi>/` (zstd-jni ships no Android natives), for Pojav/Android clients.
+
+### Player-facing messages (keep these rules when adding any disconnect/notice text)
+
+- **Headline = the real cause; ZstdNet only in the footer** (`ZstdNet 诊断 · ZN-xxx`). Never word an
+  ambiguous failure as "not installed" — a server that is still starting, crashed, or sits behind a
+  tunnel with nothing running produces the same bytes. Only `ZN-C01` (peer answered ≥4 non-zstd bytes)
+  may say "not a ZstdNet server". Server kicks (whitelist/ban/mod mismatch/login plugins) pass through untouched.
+- Server-originated text (`server/EntryNotices`, `auth/PremiumVerificationService`) is **bilingual literal**
+  JSON (the client may be an old ZstdNet or vanilla); client-originated text (`proxy/LocalZstdNet`) uses
+  **translate keys** from `assets/zstdnet/lang`. JSON is built with `core/protocol/TextComponentJson`.
+- Error codes: client N01–N04 / C01, server S01–S04 / F01 / R01 / C02, premium A02–A04. The table lives in
+  the READMEs — update both when adding one.
+- `server/ServerHealth` **(common)** holds lifecycle phase (STARTING/RUNNING/STOPPING) + a main-thread
+  heartbeat. Each variant's `ServerProxyBootstrap` calls `RUNTIME.prepareEarlyEntry()` in `init()` (binds the
+  entry port at mod init → "server is starting" notices), `ServerHealth.heartbeat()` every tick, and
+  `RUNTIME.beginShutdown()` (not `stop()`) in ServerStopping (keeps the port answering "stopping" until JVM exit;
+  LAN = plain stop). `DedicatedServerAutoPort` releases the early listener if auto-takeover ends up inactive.
+  The freeze watchdog only speaks when the backend has sent **no byte** (`FirstByteGate`), so a missing
+  heartbeat can never block logins (no heartbeat ⇒ `stalledMillis()==0`).
+- `server/ProxyProtocol` + `server/IpAllowList` **(common)** — PROXY v1/v2 parsing and the
+  `proxy_protocol=off|optional|required` policy (legacy `trust_proxy_protocol` maps to required/off).
+- `proxy/ConnectionDiagnostics` + `proxy/KnownZstdServers` **(common)** — last-connection outcome, the
+  launcher `joinServer` failure (recorded by each variant's premium client hook), and per-address
+  "last worked over ZSTD" memory. Each client variant has `client/DisconnectScreenAddon` (grey diagnostic
+  lines + "copy diagnostics" button + "join with an offline identity" for the premium identity guard) and
+  records the last real connect target in `coremod/ConnectScreenHooks`.
+- `auth/PremiumGuardAck` **(common)** — guard self-service: client re-joins with a `\0zstdnet-guard-ack=1`
+  handshake marker (stripped by the server proxy, which reads the login-start name and grants a one-shot
+  ack); `PremiumVerificationService` then forgets the registry entry and admits an **offline** identity
+  (never the premium UUID). Gated by `premium_uuid_guard_self_service`.
+- HUD/text colours on MC 1.21.6+ must carry alpha (`0xFFxxxxxx`) — `text()`/`drawString` skip alpha-0 text.
 
 Runtime config files live in Minecraft's `config/`: `zstdnet-client.toml` (client) and
 `zstdnet-server.properties` (server, auto-maintained). Player-facing commands: `/zstdhud`

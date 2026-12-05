@@ -6,7 +6,8 @@
 
 ## 进不去服务器 / 连接失败
 
-逐项排查：
+先看断开界面上的提示：**标题写的就是真实原因**（服务器正在启动、主线程卡死、游戏服务器没在运行、正版验证没过……），
+底部的 `ZN-xxx` 可对照下一节「[断开提示与错误码](#断开提示与错误码zn-xxx)」。然后逐项排查：
 
 1. **版本 / 加载器对不对**：客户端 jar 必须和你的游戏版本、加载器一致（见 [玩家怎么用](for-players.md) 第一步）。
 2. **服务端开了吗**：服主的 `zstdnet-server.properties` 里 `enabled=true` 了吗？
@@ -15,8 +16,40 @@
    - mod 服默认 `auto_takeover=true` → 连**原来的地址端口**即可。
    - 插件服 / Velocity 群组服 / 手动模式 → 要连服主指定的 **zstd 入口端口**（插件服、Velocity 默认都是游戏端口 + 1，如 `:25566`）。
 5. **防火墙 / 安全组**：服主要放行对外的 zstd 入口端口。
-6. **开了 `trust_proxy_protocol=true`？** 那么直连 zstd 端口、但不带 PROXY v2 头的连接会被**故意拒绝**
-   （防伪造真实 IP）。直连场景请保持 `trust_proxy_protocol=false`。
+6. **设了 `proxy_protocol=required`（或旧版 `trust_proxy_protocol=true`）？** 那么直连 zstd 端口、但不带 PROXY 头的连接
+   会被**故意拒绝**（防伪造真实 IP）。frp 与直连（Natter 打洞、局域网、公网）共用一个端口时请用 `optional`（新配置默认）。
+
+---
+
+## 断开提示与错误码（ZN-xxx）
+
+ZstdNet 的提示标题写真实原因，「ZstdNet 诊断 · ZN-xxx」只是底部一行小字。白名单、封禁、模组不匹配、登录插件等
+**服务器自己的踢出原样显示**，不会被改写。
+
+- **只有对方确实回了非 ZstdNet 数据**，才会提示「这个地址不是 ZstdNet 服务器」；「连上即被关闭、没收到任何数据」多半是
+  隧道后面的服务器正在启动 / 已停止 / 刚崩溃。若这个地址最近用 ZstdNet 连成功过，还会补一句「该服务器 N 前还能用
+  ZstdNet 连接，多半正在启动 / 重启 / 已停止」。
+- 走了 ZstdNet 的连接断开后，断开界面会多 1～2 行灰字诊断（如「ZstdNet 线路正常：断开由服务器发起，原因见上方（与 ZstdNet 无关）」），
+  并有 **「复制诊断信息」** 按钮——找服主求助时把它复制给对方最省事。
+- 服务器列表显示红字「启动中」「卡顿中」「关闭中」「离线」时，说明服务器本身还没准备好，等一会儿再进即可。
+
+| 来源 | 错误码 |
+|---|---|
+| 客户端 | `N01` 连不上（被拒绝 / 超时 / 域名解析失败）· `N02` 连上即被关闭、没收到任何数据 · `N03` 握手中途断开 · `N04` 15 秒无响应 · `C01` 不是 ZstdNet 服务器 |
+| 服务端 | `S01` 正在启动 · `S02` 主线程卡死 · `S03` 正在关闭 / 重启 · `S04` 游戏服务器没有在运行 · `F01` 连接高峰限流 · `R01` 原版客户端连了只收 ZSTD 的端口（需安装 mod）· `C02` 压缩握手不兼容（请更新 ZstdNet） |
+| 正版验证 | `A02` 无法连接会话服务器（服务器侧问题）· `A03` 需要正版账号（strict）· `A04` 正版身份保护（见下节） |
+
+---
+
+## 正版服提示「请重新登录启动器」（ZN-A04）？
+
+这个名字以前用正版进过这台服，这次正版验证没通过（多半是启动器会话过期），被「正版身份保护」拦下，防止你以离线身份进服、
+看起来背包全没了。
+
+- **你仍有这个正版账号**：在启动器里重新登录后再进，数据都在。
+- **你已改用离线账号**：断开界面有「**改用离线身份进入（全新档案）**」按钮，点击即重连并以离线身份进入。注意这是**全新档案**，
+  原正版档案的背包 / 进度**不会**带过来。
+- 服主若不想让人自助解除，可设 `premium_uuid_guard_self_service=false`（之后只能由管理员删除 `config/zstdnet-premium-players.properties` 里的条目）。
 
 ---
 
@@ -112,9 +145,11 @@ AutoModpack 日志里表现为 `Modpack server ... is unreachable; continuing wi
 如果仍看到 `127.0.0.1`：
 
 - 确认没把 `real_ip_forwarding` 改成 `false`；
-- 若 ZstdNet 前面还有 FRP / 反代，ZstdNet 自己看到的就是 frpc 的地址，需要额外配置
-  `trust_proxy_protocol=true` + `trusted_proxy_ips`，并在 frp 侧开启 PROXY protocol v2
-  （见 [`README.zh-CN.md`](../README.zh-CN.md) 的「真实 IP / FRP PROXY v2 怎么选」）；
+- 若 ZstdNet 前面还有 FRP / 反代，ZstdNet 自己看到的就是 frpc 的地址，需要配置
+  `proxy_protocol=optional`（新配置默认；混合模式，直连玩家照常进）+ `trusted_proxy_ips`（支持 IP / CIDR），
+  并在 frp 侧开启 PROXY protocol（`transport.proxyProtocolVersion = "v2"`，v1 也可）
+  （见 [`README.zh-CN.md`](../README.zh-CN.md#真实-ip--frp-proxy-v2-怎么选) 的「真实 IP / FRP PROXY v2 怎么选」）。
+  插件版的 ZstdNet 端口前**不需要**再挂 HAProxyDetector；
 - 个别特殊服务端内核上注入失败时，日志里会有一条 `WARN`，此时代理照常工作、只是不还原 IP。
 
 ---

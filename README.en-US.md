@@ -97,7 +97,10 @@ ZstdNet can now verify premium accounts **itself**: during login it uses a custo
 - The `premium_verification` option (`config/zstdnet-server.properties`) defaults to `auto`: it **follows `server.properties`'s `online-mode`**. So you just set a premium server to `online-mode=true` as usual — ZstdNet enables built-in verification automatically and forces the backend to offline mode at runtime to keep compression working (**without rewriting `online-mode` on disk**). Use `on`/`off` to force it.
 - `premium_verification_mode`: `lenient` (default — premium players get their real UUID, others fall back to an offline UUID) or `strict` (premium-only).
 - authlib-injector / self-hosted Yggdrasil is supported via `premium_session_server` (accepts a comma-separated list of base URLs, tried in order; when the server JVM runs authlib-injector, the skin-station address is auto-detected — LittleSkin / LinkSkin work with zero config).
-- Premium identity guard (`premium_uuid_guard`, on by default): a name that previously joined as a verified premium account is rejected with a clear "please re-login in your launcher" message when its session fails to verify, instead of silently falling back to an offline UUID (which would look like a wiped inventory).
+- Premium identity guard (`premium_uuid_guard`, on by default): a name that previously joined as a verified premium account is rejected with a clear "please re-login in your launcher" message (ZN-A04) when its session fails to verify, instead of silently falling back to an offline UUID (which would look like a wiped inventory).
+  - Self-service (`premium_uuid_guard_self_service`, on by default): the rejection screen shows a "Join with an offline identity (new profile)" button. Clicking it reconnects; the server removes that name from `config/zstdnet-premium-players.properties` and lets the player in with an **offline UUID** — a brand-new profile; the premium profile's inventory/progress is **not** carried over (an offline account is never allowed to reuse the premium UUID, or anyone typing the name could take the inventory). Players who still own the premium account should re-login in their launcher instead (keeps their data).
+  - Note for admins: anyone can press the button, so an impersonator could also join under that name with a fresh offline profile (without access to the original data). Set `premium_uuid_guard_self_service=false` to restore the old behavior where only an admin can remove the entry. Works on mod servers and the Velocity plugin.
+- Rejections state the real cause: ZN-A03 "account not verified as premium" (strict mode; explains re-login / offline account / wrong skin site) and ZN-A02 "session server unreachable" (a server-side problem, not your account). The client also no longer swallows the launcher's `joinServer` error (invalid/expired session, …): it is logged at WARN and shown on the disconnect screen.
 - Compatible with permission systems like LuckPerms: the premium profile swap now completes *before* the permission system reads the login UUID, so premium players are no longer wrongly kicked with "Invalid player data" due to a UUID-timing race (previously triggered on hybrid servers such as Arclight + LuckPerms + an external login). **Covered on every loader — Forge / NeoForge / Fabric** (Fabric via a mixin gate, the rest via coremods).
 
 > **The built-in feature now ships in every mod loader**: Fabric, Forge, and NeoForge (1.18.2 ~ 26.3; see `PREMIUM_VERIFICATION.md`). **The Bukkit/Spigot plugin does not support it** (a standalone proxy cannot hook MC login) — on the plugin keep the backend on `online-mode=false` (optionally pairing [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid) to preserve premium identity). **The Velocity plugin does support it** (it hooks Velocity's own login flow — see "[Velocity Proxy Plugin](#velocity-proxy-plugin)"). ZstdNet will not silently switch the backend to offline on a loader that cannot verify.
@@ -136,6 +139,14 @@ If you also use FRP, HAProxy, NAT traversal, or any other forwarding layer, make
 If your modpack includes Sable / Create Aeronautics or any other mod that depends on same-port UDP, make sure the forwarding layer also forwards both TCP and UDP on the same port. ZstdNet listens on both TCP and UDP at the client-side local address `127.0.0.1:<local proxy port>` and forwards UDP packets unchanged to the same remote port; if your public tunnel only forwards TCP, Sable may fall back to its slower TCP pipeline.
 
 With the default config, dedicated servers no longer need manual port planning. ZstdNet will read `server-port`, keep it as the public entry, and automatically move the backend to another free local port.
+
+**Honest messages while starting / stopping / frozen**, instead of being misreported as "ZstdNet not installed":
+
+- `startup_notice=true` (default): when the config file already exists and `enabled=true`, ZstdNet opens the entry port at mod initialization (long before the world loads; with `auto_takeover` that is `server-port`). Players joining before startup finishes see "server is starting (x so far, last boot took about y)" (ZN-S01), and the server list shows a red "Starting" version plus the elapsed time. During shutdown the port stays open and players see "server is shutting down or restarting" (ZN-S03). The last boot time is stored in `config/zstdnet-state.properties`. Set `false` to restore the old behavior.
+- `freeze_notice_after=10s` (`0` disables): if a login gets no answer from the backend and the main thread hasn't ticked for longer than this, the player is told "the server's main thread has not responded for N s" (ZN-S02) before the client's own timeout; the server list shows "Not responding". It only speaks when the backend really isn't answering, so it can't block healthy logins.
+- If the backend game server refuses the connection, players see "game server is not running" with the exact cause (ZN-S04; the server list shows "Offline").
+
+All messages and codes are listed in "[Disconnect messages & error codes](#disconnect-messages--error-codes)".
 
 ## Plugin & Hybrid Servers (Bukkit / Spigot / Paper / Arclight / Mohist)
 
@@ -183,7 +194,9 @@ players with ZstdNet      ──► plugin proxy 25566 ──(decompress)──�
 
 **Real IP is restored automatically**: because the proxy dials the backend over loopback, a relayed player would otherwise show up as `127.0.0.1` in the join log, `/ban-ip`, connection throttling and any IP-based plugin. The plugin fixes this the same way the mod builds do — the proxy tags the login handshake with the player's real address, and the plugin reads that tag off the first frame, strips it (so it never reaches the backend), and rewrites the connection's address. It is on by default; set `real_ip_forwarding=false` in `zstdnet-server.properties` to disable. The tag is only trusted on loopback connections, so vanilla players connecting straight to `server-port` are never parsed and cannot spoof an address. If injection fails on an unusual server build, a `WARN` is logged once and the proxy keeps working without the restore. (The Velocity plugin restores the real IP automatically as well — see "[Velocity Proxy Plugin](#velocity-proxy-plugin)".)
 
-> If frp / a reverse proxy sits in front of ZstdNet, the address ZstdNet itself sees is frpc's, so you still need `trust_proxy_protocol=true` + `trusted_proxy_ips` plus PROXY protocol v2 on the frp side — see "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)".
+> If frp / a reverse proxy sits in front of ZstdNet, the address ZstdNet itself sees is frpc's, so configure `proxy_protocol` (new configs default to `optional`) + `trusted_proxy_ips` and enable PROXY protocol on the frp side — see "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)". You **no longer need** HAProxyDetector or similar in front of the ZstdNet port; the real IP still reaches the backend through ZstdNet's own forwarding.
+
+**Startup / shutdown messages**: the plugin loads at `load: STARTUP`, so the proxy port already answers "server is starting" (ZN-S01) while worlds load, and switches to normal forwarding on `ServerLoadEvent` (real-IP restore is attached at that point too). On Paper, during a full server shutdown the port keeps answering "stopping" (ZN-S03); a plugin reload releases the port immediately. `startup_notice` / `freeze_notice_after` mean the same as on a mod server (see "[Dedicated Server Setup](#dedicated-server-setup)").
 
 ## Velocity Proxy Plugin
 
@@ -216,13 +229,13 @@ players with ZstdNet      ──► ZstdNet 25566 ──(decompress)──► 12
 
 **Handled automatically — no `velocity.toml` changes needed**:
 
-- **Real IP**: with the default `real_ip_forwarding=true`, Velocity sees the player's real IP (bans, logs, rate limits all work), and backends get it too through Velocity's player-info forwarding. It also works when `velocity.toml` has `haproxy-protocol = true`. The marker is only trusted from local connections, so it cannot be spoofed. If frp sits in front of the ZstdNet port, the usual rules apply: configure `trust_proxy_protocol` + `trusted_proxy_ips` as in "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)".
+- **Real IP**: with the default `real_ip_forwarding=true`, Velocity sees the player's real IP (bans, logs, rate limits all work), and backends get it too through Velocity's player-info forwarding. It also works when `velocity.toml` has `haproxy-protocol = true`. The marker is only trusted from local connections, so it cannot be spoofed. If frp sits in front of the ZstdNet port, the usual rules apply: configure `proxy_protocol` + `trusted_proxy_ips` as in "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)".
 - **Compression**: the plugin turns off Velocity's own zlib compression **only for connections coming through ZstdNet** (ZSTD on top of zlib gains almost nothing); vanilla players keep Velocity's `compression-threshold`.
-- **Premium accounts**: when Velocity has `online-mode=true`, ZstdNet connections skip Velocity's AES encryption handshake (encryption would make compression impossible) and use ZstdNet's built-in premium verification instead: `premium_verification=auto` follows Velocity's `online-mode`, and `premium_verification_mode`, `premium_session_server`, `premium_uuid_guard` and `premium_pass_real_ip` work as in the mod (see "[Built-in premium verification](#built-in-premium-verification-no-extra-mod-needed)"). Clients that complete verification: Forge 1.18.2 / 1.19.2 / 1.20.1 and NeoForge 1.20.1 / 1.21.1 (1.4.2-m1+), every Fabric version, and NeoForge 1.21.11 / 26.x (1.4.2-m2.9+). Clients that can't answer (older builds, offline launcher sessions) are handled per `premium_verification_mode` (`lenient` falls back to an offline UUID, `strict` rejects; names that previously joined as premium are protected by `premium_uuid_guard`). Forge 1.16.5 clients have no out-of-band verification and go through Velocity's own online-mode login as usual (encrypted; the plugin then keeps Velocity's zlib compression, ZSTD just adds nothing). Vanilla players connecting straight to Velocity still get Velocity's normal online-mode authentication.
+- **Premium accounts**: when Velocity has `online-mode=true`, ZstdNet connections skip Velocity's AES encryption handshake (encryption would make compression impossible) and use ZstdNet's built-in premium verification instead: `premium_verification=auto` follows Velocity's `online-mode`, and `premium_verification_mode`, `premium_session_server`, `premium_uuid_guard` (including the `premium_uuid_guard_self_service` button) and `premium_pass_real_ip` work as in the mod (see "[Built-in premium verification](#built-in-premium-verification-no-extra-mod-needed)"). Clients that complete verification: Forge 1.18.2 / 1.19.2 / 1.20.1 and NeoForge 1.20.1 / 1.21.1 (1.4.2-m1+), every Fabric version, and NeoForge 1.21.11 / 26.x (1.4.2-m2.9+). Clients that can't answer (older builds, offline launcher sessions) are handled per `premium_verification_mode` (`lenient` falls back to an offline UUID, `strict` rejects; names that previously joined as premium are protected by `premium_uuid_guard`). Forge 1.16.5 clients have no out-of-band verification and go through Velocity's own online-mode login as usual (encrypted; the plugin then keeps Velocity's zlib compression, ZSTD just adds nothing). Vanilla players connecting straight to Velocity still get Velocity's normal online-mode authentication.
 
 **Clients need no update** to get compression. With the client's default `raw_fallback=true`, a mod player who connects to Velocity's normal port simply plays uncompressed.
 
-**Limitations**: the Bukkit plugin's voice-port sync (auto-detecting independent UDP ports and pushing them to clients) is not ported to Velocity; only same-port UDP passthrough applies there. Switching between backend servers works as usual — ZstdNet sits in front of Velocity and never sees a backend switch as a new connection.
+**Limitations**: the Bukkit plugin's voice-port sync (auto-detecting independent UDP ports and pushing them to clients) is not ported to Velocity; only same-port UDP passthrough applies there. The "server is starting" / "main thread frozen" messages (`startup_notice` / `freeze_notice_after`) do not apply to Velocity either. Switching between backend servers works as usual — ZstdNet sits in front of Velocity and never sees a backend switch as a new connection.
 
 ## Typical FRP Chain
 
@@ -248,30 +261,33 @@ Then the recommended setup is:
 
 ## Real IP / FRP PROXY v2 Mode
 
-If players connect directly to the ZstdNet entry port, such as public direct connection, LAN direct connection, or virtual LAN direct connection, keep:
+With FRP / a reverse proxy in front, ZstdNet sees frpc's address. To let the backend see the player's real IP, frp must send a PROXY protocol header (both v1 text and v2 binary are accepted), and `proxy_protocol` decides whether ZstdNet trusts it:
+
+| `proxy_protocol` | Behavior |
+|---|---|
+| `off` | Never trust. A header, if present, is stripped; the source IP is the socket address |
+| `optional` (**default for new configs, recommended**) | Mixed mode: connections from `trusted_proxy_ips` that carry a header get the real IP from it; connections without a header are treated as direct — frp plus Natter hole-punching, LAN and public direct players can **share one port**. A header from a peer not in the list is ignored (not trusted, logged once per IP), but the connection is not rejected |
+| `required` | Strict: only trusted peers with a valid header are accepted, everything else is rejected (same as the old `trust_proxy_protocol=true`) |
+
+If players all connect directly (public / LAN / virtual LAN), keep the default — ZstdNet reads the player's IP straight from the TCP connection. With FRP in front:
 
 ```properties
-trust_proxy_protocol=false
-```
-
-In this mode, ZstdNet reads the player's IP directly from the TCP connection. Public direct connections expose the player's public IP; LAN or virtual LAN direct connections expose the player's LAN / virtual-network IP.
-
-Only enable this when there is an FRP / reverse-proxy layer in front of ZstdNet and you want the backend to see the player's real IP:
-
-```properties
-trust_proxy_protocol=true
+# switch to required if players may only come in through frp
+proxy_protocol=optional
 trusted_proxy_ips=127.0.0.1,::1,0:0:0:0:0:0:0:1
 ```
 
-The FRP TCP proxy must also send PROXY Protocol v2, for example:
+The FRP TCP proxy must also send PROXY protocol (v2 recommended, `"v1"` works too), for example:
 
 ```toml
 transport.proxyProtocolVersion = "v2"
 ```
 
-`trusted_proxy_ips` is the list of proxy machines that are allowed to tell ZstdNet the player's real IP. It is not a player IP allowlist and not a list of allowed network ranges. If frpc runs on the same machine as the server, keep the default localhost values. If frpc runs on another machine, put the LAN / virtual-network IP that machine uses to connect to this server.
+`trusted_proxy_ips` is the list of proxy machines that are allowed to tell ZstdNet the player's real IP. It is not a player IP allowlist and not a list of allowed network ranges. It accepts single IPs and CIDR ranges, IPv4 and IPv6 (e.g. `127.0.0.1,::1,192.168.1.0/24`); IPv4-mapped IPv6 addresses match IPv4 rules. Only literal IPs are accepted — host names are not resolved, and invalid entries are logged and ignored. If frpc runs on the same machine as the server, keep the default localhost values. If frpc runs on another machine, put the LAN / virtual-network IP (or range) that machine uses to connect to this server. A PROXY v2 LOCAL header (health check) or v1 `UNKNOWN` falls back to the socket address.
 
-Note: when `trust_proxy_protocol=true`, direct connections to the ZstdNet entry port without a PROXY v2 header will be rejected. This includes local, LAN, virtual LAN, and public direct connections to the `listen` port. This is intentional to prevent clients from spoofing real IP addresses.
+**Upgrading from older versions**: `proxy_protocol` replaces the old `trust_proxy_protocol` key. Existing configs keep their behavior — `trust_proxy_protocol=true` → `required`, otherwise → `off` — and the old key is migrated automatically when the file is rewritten. Only newly generated configs default to `optional`; to let frp and direct players share one port on an existing server, set `proxy_protocol=optional` by hand.
+
+Note: with `required`, direct connections to the ZstdNet entry port without a PROXY header (local, LAN, virtual LAN, or public direct connections to the `listen` port) are rejected. This is intentional to prevent clients from spoofing real IP addresses.
 
 ## Singleplayer / LAN Hosting
 
@@ -357,11 +373,13 @@ After enabling `zstdhud`, you can view the following in-game:
 
 If you want to confirm whether the connection is actually using zstd, the HUD is the most direct way to check.
 
+> Fixed on 1.21.11 / 26.1 / 26.2 / 26.3 (Fabric & NeoForge): `/zstdhud on` drew only solid colored blocks with no text (text colors were missing their alpha byte).
+
 ## FAQ
 
 ### Why can't I join the server?
 
-Check these first:
+Read the disconnect screen first: the headline states the real cause, and the `ZN-xxx` in the footer can be looked up in "[Disconnect messages & error codes](#disconnect-messages--error-codes)" below. Then check these:
 
 1. If `auto_takeover=true`, players should keep using the usual public port from `server.properties`. If `auto_takeover=false`, make sure players are using the configured `listen` port.
 2. Make sure FRP or other tunnels are forwarding to the `listen` port.
@@ -371,6 +389,21 @@ Check these first:
 6. Make sure no other mod is intercepting the login or handshake flow.
 7. In LAN setups, use the Zstd port shown in chat. The game port can usually be left empty because ZstdNet follows the actual LAN session port automatically.
 8. On a Velocity network, do not install the ZstdNet mod server-side on the backends (or set `enabled=false` there); otherwise Velocity's connection to the backend is rejected (backend log: `rejected raw login attempt`).
+9. With `proxy_protocol=required`, direct connections without a PROXY header are rejected on purpose; use `optional` if frp and direct players share one port (see "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)").
+
+### Disconnect messages & error codes
+
+ZstdNet's messages put **the real cause in the headline**; "ZstdNet diagnostics - ZN-xxx" is only a small footer to quote to the server admin. **Kicks issued by the server itself** (whitelist, bans, mod mismatch, login plugins) are always passed through unchanged (a kick reason could previously get lost when the connection was torn down too early — fixed).
+
+- **The client no longer guesses "not installed"**: only when the other side really answers with non-ZstdNet data does it say "this address is not a ZstdNet server". Connected-then-closed with no data usually means the server behind a tunnel is starting, stopped or just crashed. If that address worked over ZstdNet recently, the message adds "this server worked over ZstdNet N ago — most likely starting, restarting or stopped" (remembered in `config/zstdnet-known-servers.properties`).
+- **Disconnect-screen diagnostics**: when the last connection went through ZstdNet, the vanilla disconnect screen shows 1–2 grey lines (e.g. "ZstdNet link OK: the server ended the connection; see the reason above (not caused by ZstdNet)", a connection reset / corrupt stream with the real exception, or the real launcher-session error) plus a "Copy diagnostics" button that copies a full report for the server admin.
+- Server-side status messages (starting / frozen / stopping / backend down) are described in "[Dedicated Server Setup](#dedicated-server-setup)"; premium-related ones in "[Built-in premium verification](#built-in-premium-verification-no-extra-mod-needed)".
+
+| Source | Codes |
+|---|---|
+| Client | `N01` can't connect (refused / timed out / DNS) · `N02` closed immediately without any data · `N03` dropped during handshake · `N04` no response for 15s · `C01` not a ZstdNet server |
+| Server | `S01` starting · `S02` main thread frozen · `S03` stopping / restarting · `S04` game server not running · `F01` connection-flood lockdown · `R01` vanilla client on a ZSTD-only port (needs the mod) · `C02` incompatible compressed handshake (update ZstdNet) |
+| Premium | `A02` session server unreachable · `A03` premium required (strict) · `A04` identity guard (self-service "Join with an offline identity" button on the disconnect screen) |
 
 ### Does a ratio near 100% mean it's not working?
 
@@ -519,6 +552,19 @@ Notes:
 - `handshake_timeout`：Entry handshake read timeout (default: 0, disabled)
   - Under attack, 15s-20s is safer. 3s often surfaces as a client disconnect. Do not reuse `idle_timeout` for this; that timer can drop real play connections
 
+- `proxy_protocol`：Whether to trust PROXY protocol headers (v1 / v2) from frp / a reverse proxy to restore the real IP (default for new configs: optional)
+  - `off` / `optional` (mixed, recommended) / `required` (strict, same as the old `trust_proxy_protocol=true`); see "[Real IP / FRP PROXY v2 Mode](#real-ip--frp-proxy-v2-mode)"
+  - The old `trust_proxy_protocol` key is migrated automatically (true → required, otherwise → off)
+
+- `trusted_proxy_ips`：Proxy machines allowed to forward the player's real IP (default: `127.0.0.1,::1,0:0:0:0:0:0:0:1`)
+  - Comma-separated single IPs and CIDR ranges (IPv4 / IPv6); literal IPs only, host names are not resolved
+
+- `startup_notice`：Open the entry port early and tell players "starting" / "shutting down or restarting" while the server starts or stops (default: true)
+  - Set to false to restore the old behavior
+
+- `freeze_notice_after`：When the main thread has stalled this long and the backend isn't answering a login, tell the player "the server's main thread has not responded for N s" (default: 10s)
+  - Set to 0 to disable
+
 - `stats_interval`：Interval for server logs to show traffic statistics (default: 0s, disables stats logs)
   - When set to a positive interval, periodically shows traffic information in the console
 
@@ -584,6 +630,7 @@ Notes:
   - On "Join Server" the client first sends a **zstd-compressed status probe**: only a ZstdNet server can answer it.
     If the peer does not speak ZSTD (typical case: **a SakuraFrp/OpenFrp tunnel mapping a vanilla "Open to LAN" port straight to the public internet**, with no ZstdNet behind that port) → the client joins over a **plain direct connection** and prints a chat notice ("this session is uncompressed") after joining
   - If the probe cannot even connect (server offline / wrong address) → the ZSTD proxy path is kept, so the existing clear error messages still apply
+  - If the probe is **closed without any data** → a second plain vanilla status ping decides: a real vanilla server → fall back to a vanilla connection; a tunnel with nothing behind it → stay on ZSTD and show the "closed immediately" (ZN-N02) message instead of falling back
   - ZstdNet servers genuinely behind FRP tunnels are unaffected: they pass the probe and compress as usual
   - Set to `false` for the old behavior: force ZSTD and fail the login with an error when the server lacks ZstdNet
 

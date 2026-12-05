@@ -37,7 +37,7 @@
 | 玩家：装客户端、连服、确认生效（更详细） | 👉 [玩家怎么用](for-players.md) |
 | 服主：mod 服 / 插件服 / 单机开房 / Velocity 群组服（更详细） | 👉 [开服主怎么用](for-server-owners.md) |
 | 省更多流量：字典一键、**实体/生物优化 transform**、压缩等级、LDM | 👉 [省流量进阶设置](save-bandwidth.md) |
-| 遇到问题：进不去 / 没生效 / 闪退 / 语音 等排错 | 👉 [常见问题与排错](faq.md) |
+| 遇到问题：进不去 / 断开提示与错误码（ZN-xxx）/ 没生效 / 闪退 / 语音 等排错 | 👉 [常见问题与排错](faq.md) |
 
 > 这些深入篇目前为中文。English readers: see the bilingual root manual [`../README.en-US.md`](../README.en-US.md).
 

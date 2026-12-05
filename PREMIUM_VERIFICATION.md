@@ -33,7 +33,8 @@ ZSTD 只能压缩明文。原版 online-mode 的加密握手（`EncryptionReques
 | `premium_verification_mode` | `lenient` / `strict` | `lenient` | 验证不通过（盗版/没装本 mod/客户端离线会话）时：`lenient`=回落离线 UUID 照常进服；`strict`=拒绝。与总开关正交。lenient 下「曾正版进服的玩家名」不会被静默降级——见 `premium_uuid_guard`。 |
 | `premium_session_server` | URL 列表 / 空 | 空(=自动) | 会话服基址，**支持逗号/分号分隔多个**，按序核验、命中即通过（serverId 为一次性 nonce，多问几家不会误判）。条目可写 `mojang`（=官方）、authlib-injector 皮肤站 **API 根地址**（如 `https://littleskin.cn/api/yggdrasil`，缺 `/sessionserver` 路径会自动补）或完整 sessionserver 基址。**留空=自动**：Mojang 官方；若检测到服务端 JVM 以 authlib-injector（`-javaagent`）启动，自动把该皮肤站一并纳入核验（皮肤站优先）→ LittleSkin / LinkSkin 等外置登录零配置可用。 |
 | `premium_pass_real_ip` | `true`/`false` | `false` | 核验时是否把玩家真实 IP 交给会话服（类 prevent-proxy-connections）。 |
-| `premium_uuid_guard` | `true`/`false` | `true` | **正版身份保护（防背包/数据「丢失」）**。凡曾以正版身份进入本服的玩家名（自动记录于 `config/zstdnet-premium-players.properties`），若本次正版会话校验未通过（启动器会话过期、盗版冒名等），将被**拒绝并明确提示「请重新登录启动器」**，而不是按 lenient 静默回落离线 UUID（离线 UUID 加载不到原先绑定正版 UUID 的存档，玩家侧表现为背包/进度被清空）。删除名单条目即解除对应玩家的保护。 |
+| `premium_uuid_guard` | `true`/`false` | `true` | **正版身份保护（防背包/数据「丢失」）**。凡曾以正版身份进入本服的玩家名（自动记录于 `config/zstdnet-premium-players.properties`），若本次正版会话校验未通过（启动器会话过期、盗版冒名等），将被**拒绝并明确提示「请重新登录启动器」**（ZN-A04），而不是按 lenient 静默回落离线 UUID（离线 UUID 加载不到原先绑定正版 UUID 的存档，玩家侧表现为背包/进度被清空）。删除名单条目即解除对应玩家的保护。 |
+| `premium_uuid_guard_self_service` | `true`/`false` | `true` | **正版身份保护的自助解除**。被 `premium_uuid_guard` 拦下时，断开界面出现「改用离线身份进入（全新档案）」按钮；点击即重连，服务端从名单删除该名并以**离线 UUID** 放行（全新档案，原正版存档不带过来）。按钮人人可点；设 `false` 恢复「只有管理员能删名单条目」。mod 服与 Velocity 插件均支持。详见 §5。 |
 
 ### 自动检测（A0，`DedicatedServerAutoPort`）
 - 解析三态总开关 + `online-mode` → 得到 `verificationEnabled`。
@@ -153,6 +154,15 @@ Fabric 无 Forge 那套 coremod ASM API，改用 **mixin**；但换档**时序�
   手工编辑免重启）。此后同名玩家验证失败时（会话过期/冒名），lenient 不再静默降级离线，而是断开并给出双语提示
   （`PremiumVerificationService.rejectionMessage`）。这解决了「正版会话失效 → 无提示地以离线 UUID 进服 → 加载不到
   原存档、背包看似清空」的问题；决策逻辑三分支：strict 恒拒 / 保护命中拒绝 / 其余宽松放行（`decide()`，有单测）。
+- **自助「改用离线身份进入」（`premium_uuid_guard_self_service`，默认开）**：保护命中（ZN-A04）时，断开界面出现
+  「改用离线身份进入（全新档案） / Join with an offline identity (new profile)」按钮。点击即重连，服务端把该名从
+  `config/zstdnet-premium-players.properties` 删除并以**离线 UUID** 放行——这是全新档案，正版档案的背包 / 进度**不会**
+  带过来；离线账号**永远不允许复用正版 UUID**（否则谁输入这个名字都能拿走背包）。仍拥有正版账号的玩家应改为在启动器
+  重新登录（数据保留）。服主注意：按钮人人可点，冒名者也能借此用该名字以全新离线档案进服（拿不到原存档）；不接受这一点就设
+  `premium_uuid_guard_self_service=false`，恢复只有管理员能删除名单条目的旧行为。mod 服与 Velocity 插件均支持。
+- **拒绝原因如实告知**：服务端拒绝时写明真实原因——ZN-A03「账号未通过正版验证」（strict 模式；附重新登录 / 改用了离线
+  账号 / 皮肤站不对等说明）、ZN-A02「无法连接会话服务器」（服务器侧问题，不是玩家账号的问题）、ZN-A04 正版身份保护。
+  客户端不再吞掉启动器 `joinServer` 的报错：会记 WARN 日志，并在断开界面显示真实原因（如会话无效 / 过期）。
 - **皮肤站（authlib-injector / LittleSkin / LinkSkin 等）兼容**：核验支持多会话服（`PremiumAuthState.parseSessionBases`）。
   客户端挂 authlib-injector 时其 `joinServer` 会打到皮肤站，服务端若只查 Mojang 必然核验不过（strict 表现为反复
   「验证失败」进不去；lenient 表现为静默离线降级）。现在：① 服务端 JVM 挂了 authlib-injector 时自动探测其 API 根地址
