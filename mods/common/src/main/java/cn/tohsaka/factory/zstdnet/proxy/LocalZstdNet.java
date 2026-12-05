@@ -972,7 +972,7 @@ public final class LocalZstdNet {
         return host + ":" + port;
     }
 
-    private static byte[] rewriteHandshakeDestination(byte[] handshakePayload, String host, int port) {
+    static byte[] rewriteHandshakeDestination(byte[] handshakePayload, String host, int port) {
         return rewriteHandshakeDestination(handshakePayload, host, port, false);
     }
 
@@ -1005,6 +1005,7 @@ public final class LocalZstdNet {
         }
 
         String originalHost = new String(handshakePayload, hostStart, hostLength.value(), StandardCharsets.UTF_8);
+        String hostQuery = extractHandshakeHostQuery(originalHost);
         String hostSuffix = Platforms.get().adjustHandshakeHostSuffix(extractHandshakeHostSuffix(originalHost));
         // advertise 本端支持的最高变换版本（服务端据此决定是否对下行变换）。默认关闭时不追加，握手与历史一致。
         TransformOptions ct = clientTransform;
@@ -1018,7 +1019,7 @@ public final class LocalZstdNet {
         if (guardAck) {
             hostSuffix = hostSuffix + PremiumGuardAck.handshakeSuffix();
         }
-        byte[] hostBytes = (host + hostSuffix).getBytes(StandardCharsets.UTF_8);
+        byte[] hostBytes = (host + hostQuery + hostSuffix).getBytes(StandardCharsets.UTF_8);
         return ByteArrayOps.concat(
             ByteArrayOps.slice(handshakePayload, 0, protocol.next()),
             VarIntCodec.encode(hostBytes.length),
@@ -1026,6 +1027,21 @@ public final class LocalZstdNet {
             new byte[]{(byte) (port >>> 8), (byte) port},
             ByteArrayOps.slice(handshakePayload, portEnd, handshakePayload.length)
         );
+    }
+
+    /**
+     * MC 26.4+ 的握手 host 可带查询属性 {@code host?props}：连接 ID（{@code id@host} → {@code _id}）、{@code _o} 原始地址等，
+     * 位于主机名之后、{@code \0} 后缀之前。改写目标主机时要原样保留，服务端的 {@code allowed-connection-ids} 据此放行。
+     * 旧版本的 host 里不会出现 {@code '?'}（主机名不含该字符），所以对旧版本是空串、行为不变。
+     */
+    static String extractHandshakeHostQuery(String originalHost) {
+        if (originalHost == null || originalHost.isEmpty()) {
+            return "";
+        }
+        int nul = originalHost.indexOf('\0');
+        String head = nul < 0 ? originalHost : originalHost.substring(0, nul);
+        int query = head.indexOf('?');
+        return query < 0 ? "" : head.substring(query);
     }
 
     private static String extractHandshakeHostSuffix(String originalHost) {

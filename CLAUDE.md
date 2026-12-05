@@ -17,8 +17,8 @@ commands — read them before changing proxy/config semantics:
 
 ## Repository layout — multi-loader monorepo
 
-This is **not a single Gradle project**. It is twenty parallel, independent projects
-(eighteen mod variants + one Bukkit/Spigot plugin + one Velocity plugin; each with its own `build.gradle` / `settings.gradle`
+This is **not a single Gradle project**. It is twenty-one parallel, independent projects
+(nineteen mod variants + one Bukkit/Spigot plugin + one Velocity plugin; each with its own `build.gradle` / `settings.gradle`
 — there is no root settings.gradle), plus a shared **`mods/common`** source-only module that is the
 single source of truth for the loader-agnostic core:
 
@@ -38,10 +38,11 @@ mods/1.21.11/zstdnet-neoforge    NeoForge 1.21.11    JDK 21  (26.1-shaped client
 mods/1.21.11/zstdnet-fabric      Fabric 1.21.11      JDK 21  (Loom 1.15.x + classic `fabric-loom` id; see §15)
 mods/26.1/zstdnet-neoforge       NeoForge 26.1       JDK 25  (un-obfuscated; covers 26.1.x = 26.1.1/26.1.2)
 mods/26.1/zstdnet-fabric         Fabric 26.1         JDK 25  (un-obfuscated Loom; covers 26.1.x)
-mods/26.2/zstdnet-neoforge       NeoForge 26.2       JDK 25  (un-obfuscated; NeoForge 26.2.x still beta; see §14)
+mods/26.2/zstdnet-neoforge       NeoForge 26.2       JDK 25  (un-obfuscated; NeoForge ≥26.2.0.57 stable; MDG 2.0.147; see §14)
 mods/26.2/zstdnet-fabric         Fabric 26.2         JDK 25  (un-obfuscated Loom; see §14)
-mods/26.3/zstdnet-neoforge       NeoForge 26.3       JDK 25  (NeoForge 26.3.x still beta; ModDevGradle 2.0.147; see §17)
+mods/26.3/zstdnet-neoforge       NeoForge 26.3       JDK 25  (NeoForge ≥26.3.0.76 stable; ModDevGradle 2.0.147; see §17)
 mods/26.3/zstdnet-fabric         Fabric 26.3         JDK 25  (un-obfuscated Loom; see §17)
+mods/26.4/zstdnet-fabric         Fabric 26.4         JDK 25  (built against 26.4-rc-1; Loom 1.19.7 → Gradle 9.8.2; no NeoForge 26.4 yet; see §18)
 mods/bukkit/zstdnet-bukkit       Bukkit/Spigot/Paper plugin (server-only)  JDK 17 bytecode, version-independent
 mods/velocity/zstdnet-velocity   Velocity proxy plugin (proxy-only)        JDK 17 bytecode (--release 17), velocity-api 3.4.0 → Velocity 3.4/3.5/4.x
 ```
@@ -51,7 +52,10 @@ mods/velocity/zstdnet-velocity   Velocity proxy plugin (proxy-only)        JDK 1
 > for the 26.1 → 26.2 deltas (26.2 reworked the client GUI: `ShareToLanScreen` → `MultiplayerOptionsScreen`,
 > `Minecraft.screen`/`Options.hideGui`/`Connection.isEncrypted()` all moved) and §17 for 26.2 → 26.3 (the LAN
 > screen was merged again into `screens.WorldOptionsScreen`, and **input moved from GLFW to SDL3** — key codes
-> changed, so never hardcode `257`/`335`; use `InputConstants.KEY_*` or `KeyEvent.isConfirmation()`). The Bukkit plugin is
+> changed, so never hardcode `257`/`335`; use `InputConstants.KEY_*` or `KeyEvent.isConfirmation()`) and §18 for
+> 26.3 → 26.4 (login rewritten around a session-key exchange: `authenticatedProfile` → `resolvedUserProfile`,
+> `ClientIntentionPacket` became a record with no `(FriendlyByteBuf)` ctor, and the handshake host may now carry
+> `?query` properties — connection IDs for `allowed-connection-ids` — which the proxy must keep). The Bukkit plugin is
 > version-independent and runs on 26.1.x / 26.2.x servers unchanged (no rebuild needed).
 >
 > **MC 1.21.11** is the odd one in between (§15): its *client* API is already 26.1-shaped
@@ -261,7 +265,8 @@ Runtime config files live in Minecraft's `config/`: `zstdnet-client.toml` (clien
 
 Builds use an **external build root** at `../zstdnet-build` (a sibling of this repo, gitignored).
 It must contain a Gradle 8.8 distribution at `tools/gradle-8.8` (and, for MC 26.1+, a Gradle 9.x
-distribution at `tools/gradle-9.4.1`) and holds all caches and output jars — `build.gradle` redirects
+distribution at `tools/gradle-9.4.1`; Fabric 26.4 needs `tools/gradle-9.8.2` because Loom 1.19 requires Gradle ≥9.8)
+and holds all caches and output jars — `build.gradle` redirects
 `layout.buildDirectory` there, so there is no in-repo `build/`. Builds use the external `gradle.bat`
 directly (not the in-repo wrapper). Required JDKs: 17, 21, 25 (and 8 for the 1.16.5 Forge variant).
 
@@ -292,16 +297,17 @@ PowerShell build scripts at the repo root pick the right JDK and gradle invocati
 .\build-neoforge.ps1 -MinecraftVersion 1.20.1  # NeoForge 1.20.1 (JDK 17)
 .\build-neoforge.ps1 -MinecraftVersion 1.21.11 # NeoForge 1.21.11 (JDK 21, Gradle 8.8)
 .\build-neoforge.ps1 -MinecraftVersion 26.1    # NeoForge 26.1 (JDK 25, Gradle 9.4.1)
-.\build-neoforge.ps1 -MinecraftVersion 26.2    # NeoForge 26.2 (JDK 25, Gradle 9.4.1; 26.2.x still beta)
-.\build-neoforge.ps1 -MinecraftVersion 26.3    # NeoForge 26.3 (JDK 25, Gradle 9.4.1; 26.3.x still beta)
+.\build-neoforge.ps1 -MinecraftVersion 26.2    # NeoForge 26.2 (JDK 25, Gradle 9.4.1)
+.\build-neoforge.ps1 -MinecraftVersion 26.3    # NeoForge 26.3 (JDK 25, Gradle 9.4.1)
 .\build-fabric.ps1   -MinecraftVersion 1.20.4  # Fabric 1.20.4 (JDK 17, Gradle 8.8; covers 1.20.3/1.20.4)
 .\build-fabric.ps1   -MinecraftVersion 1.21.11 # Fabric 1.21.11 (JDK 21, Gradle 9.4.1 — Loom 1.15.x)
 .\build-fabric.ps1   -MinecraftVersion 26.1    # Fabric 26.1 (JDK 25, Gradle 9.4.1); also supports 1.20.1/1.21.1
 .\build-fabric.ps1   -MinecraftVersion 26.2    # Fabric 26.2 (JDK 25, Gradle 9.4.1)
 .\build-fabric.ps1   -MinecraftVersion 26.3    # Fabric 26.3 (JDK 25, Gradle 9.4.1)
+.\build-fabric.ps1   -MinecraftVersion 26.4    # Fabric 26.4 (JDK 25, Gradle 9.8.2 — Loom 1.19.x)
 .\build-bukkit.ps1                             # Bukkit/Spigot/Paper plugin (JDK 17, version-independent)
 .\build-velocity.ps1                           # Velocity proxy plugin (JDK 17, Gradle 8.8; Velocity 3.4/3.5/4.x)
-.\build-all.ps1                                # all 20 variants serially into ../zstdnet-build/dist/
+.\build-all.ps1                                # all 21 variants serially into ../zstdnet-build/dist/
 .\build-all.ps1 -Only bukkit,velocity          # only the given keys (e.g. forge-1.20.1, fabric-26.1, velocity)
 ```
 

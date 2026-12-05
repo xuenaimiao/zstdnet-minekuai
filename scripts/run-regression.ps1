@@ -168,6 +168,14 @@ $targets = @(
         gradleBat = Join-Path $buildRoot 'tools\gradle-9.4.1\bin\gradle.bat'
     },
     @{
+        # 26.4 Fabric: Loom 1.19 requires Gradle 9.8+
+        name = 'fabric-26.4'
+        projectDir = Join-Path $repoRoot 'mods\26.4\zstdnet-fabric'
+        projectCacheDir = Join-Path $buildRoot 'cache\project-cache\zstdnet-fabric-26.4-regression'
+        javaHome = $jdk25
+        gradleBat = Join-Path $buildRoot 'tools\gradle-9.8.2\bin\gradle.bat'
+    },
+    @{
         # 插件端（版本无关，Java 17 字节码）。仅构建+单元测试；专用服/LAN 校验只针对 mod 变体，不覆盖插件。
         name = 'bukkit'
         projectDir = Join-Path $repoRoot 'mods\bukkit\zstdnet-bukkit'

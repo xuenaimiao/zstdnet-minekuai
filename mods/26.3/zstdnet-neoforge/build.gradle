@@ -115,7 +115,8 @@ processResources {
         mod_id      : mod_id,
         mod_name    : mod_name,
         mod_version : mod_version,
-        neo_version : neo_version
+        neo_version : neo_version,
+        neo_min_version : neo_min_version
     ]
     inputs.properties(replaceProperties)
 

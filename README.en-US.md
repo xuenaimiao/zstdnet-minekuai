@@ -40,8 +40,9 @@ Raw: 189.07 GB (4.8MB/s) | Zstd: 10.28 GB (303.7KB/s) | Ratio: 5.44% | Conns: 8
 It is recommended to install this mod on both the client and the server.
 
 - Current versions supported in this repository:
-  Forge 1.19.2, Forge 1.20.1, NeoForge 1.20.1, NeoForge 1.21.1, Fabric 1.20.1, Fabric 1.20.4, Fabric 1.21.1, NeoForge 1.21.11, Fabric 1.21.11, NeoForge 26.1, Fabric 26.1, NeoForge 26.2, Fabric 26.2, NeoForge 26.3, Fabric 26.3
-  (the 26.1 builds cover the whole 26.1.x line, i.e. 26.1.1 / 26.1.2, the 26.2 builds cover 26.2.x, and the 26.3 builds cover 26.3.x; all require Java 25; NeoForge 26.2.x / 26.3.x is still beta)
+  Forge 1.19.2, Forge 1.20.1, NeoForge 1.20.1, NeoForge 1.21.1, Fabric 1.20.1, Fabric 1.20.4, Fabric 1.21.1, NeoForge 1.21.11, Fabric 1.21.11, NeoForge 26.1, Fabric 26.1, NeoForge 26.2, Fabric 26.2, NeoForge 26.3, Fabric 26.3, Fabric 26.4
+  (the 26.1 builds cover the whole 26.1.x line, i.e. 26.1.1 / 26.1.2, the 26.2 builds cover 26.2.x, and the 26.3 builds cover 26.3.x; all require Java 25; NeoForge 26.2 / 26.3 are now stable — they require NeoForge ≥ 26.2.0.57 / ≥ 26.3.0.76, earlier betas are no longer supported)
+  (Fabric 26.4 is currently built against 26.4-rc-1 and covers the 26.4 RC, the final release and 26.4.x; there is no NeoForge 26.4 yet)
   (1.21.11 requires Java 21; that build targets 1.21.11 only — it is not compatible with 1.21.9 / 1.21.10)
   (the Fabric 1.20.4 build also covers 1.20.3 — identical mappings; 1.20.2 and 1.20.5+ are NOT compatible)
 - **Plugin servers (no mod loader)**: Bukkit / Spigot / Paper / Purpur, plus hybrid servers like Arclight / Mohist — see "[Plugin & Hybrid Servers](#plugin--hybrid-servers-bukkit--spigot--paper--arclight--mohist)" below
@@ -103,7 +104,7 @@ ZstdNet can now verify premium accounts **itself**: during login it uses a custo
 - Rejections state the real cause: ZN-A03 "account not verified as premium" (strict mode; explains re-login / offline account / wrong skin site) and ZN-A02 "session server unreachable" (a server-side problem, not your account). The client also no longer swallows the launcher's `joinServer` error (invalid/expired session, …): it is logged at WARN and shown on the disconnect screen.
 - Compatible with permission systems like LuckPerms: the premium profile swap now completes *before* the permission system reads the login UUID, so premium players are no longer wrongly kicked with "Invalid player data" due to a UUID-timing race (previously triggered on hybrid servers such as Arclight + LuckPerms + an external login). **Covered on every loader — Forge / NeoForge / Fabric** (Fabric via a mixin gate, the rest via coremods).
 
-> **The built-in feature now ships in every mod loader**: Fabric, Forge, and NeoForge (1.18.2 ~ 26.3; see `PREMIUM_VERIFICATION.md`). **The Bukkit/Spigot plugin does not support it** (a standalone proxy cannot hook MC login) — on the plugin keep the backend on `online-mode=false` (optionally pairing [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid) to preserve premium identity). **The Velocity plugin does support it** (it hooks Velocity's own login flow — see "[Velocity Proxy Plugin](#velocity-proxy-plugin)"). ZstdNet will not silently switch the backend to offline on a loader that cannot verify.
+> **The built-in feature now ships in every mod loader**: Fabric, Forge, and NeoForge (1.18.2 ~ 26.4; see `PREMIUM_VERIFICATION.md`). **The Bukkit/Spigot plugin does not support it** (a standalone proxy cannot hook MC login) — on the plugin keep the backend on `online-mode=false` (optionally pairing [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid) to preserve premium identity). **The Velocity plugin does support it** (it hooks Velocity's own login flow — see "[Velocity Proxy Plugin](#velocity-proxy-plugin)"). ZstdNet will not silently switch the backend to offline on a loader that cannot verify.
 >
 > Note: once built-in verification is on, verified players use their premium UUID, and existing offline `playerdata` is not migrated automatically (same as any offline→online switch).
 

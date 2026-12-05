@@ -2,7 +2,8 @@ plugins {
     id 'eclipse'
     id 'idea'
     id 'maven-publish'
-    id 'net.neoforged.moddev' version '2.0.141'
+    // 2.0.141 自带的 NeoFormRuntime 编不过稳定版 26.2 NeoForm（HolderSet$1.contents() 访问权限错误），同 26.3 升到 2.0.147。
+    id 'net.neoforged.moddev' version '2.0.147'
 }
 
 version = mod_version
@@ -115,7 +116,8 @@ processResources {
         mod_id      : mod_id,
         mod_name    : mod_name,
         mod_version : mod_version,
-        neo_version : neo_version
+        neo_version : neo_version,
+        neo_min_version : neo_min_version
     ]
     inputs.properties(replaceProperties)
 

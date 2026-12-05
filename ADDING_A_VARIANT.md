@@ -526,7 +526,10 @@ thin per-variant layer. The **toolchain is identical to 26.1** (JDK 25, Gradle 9
 
 **Pinned versions (26.2):** `minecraft_version=26.2`; NeoForge `neo_version=26.2.0.15-beta` (the whole 26.2.x
 NeoForge line is still **beta** — `<release>` on the maven metadata is still `26.1.2.x`; ModDevGradle resolves the
-beta fine); Fabric `loader_version=0.19.3`, `fabric_api_version=0.154.2+26.2`, `loom_version=1.16.3` (1.16.3 handles
+beta fine). **2026-12 update:** NeoForge 26.2 went stable at `26.2.0.57`; the variant now builds against `26.2.0.95`
+and declares `neo_min_version=26.2.0.57` in `neoforge.mods.toml` (betas may still break), which also required
+ModDevGradle **2.0.147** (2.0.141's NeoFormRuntime fails `recompile` on the stable NeoForm — same `HolderSet$1.contents()`
+error as §17); Fabric `loader_version=0.19.3`, `fabric_api_version=0.154.2+26.2`, `loom_version=1.16.3` (1.16.3 handles
 26.2 — Loom is version-independent in the un-obfuscated era). zstd-jni `1.5.7-7` unchanged. Metadata ranges:
 `neoforge.mods.toml` minecraft `versionRange="[26.2,26.3)"`; `fabric.mod.json` `"minecraft": ">=26.2 <26.3"`;
 `javaVersion`/`java` stay `25`; mixin `compatibilityLevel "JAVA_25"`. `pack.mcmeta` `pack_format` unchanged from 26.1.
@@ -696,7 +699,8 @@ TAB 头像）与端到端连服压缩。
 Reference variants: `mods/26.3/zstdnet-neoforge` + `mods/26.3/zstdnet-fabric`（模板 = 对应的 `mods/26.2/*`）。
 26.3 于 2026-09-15 发布（protocol 777，`java_version` 25）。`mods/common` 一行未改；只动了薄层 + 构建配置。
 
-**Pinned versions (26.3):** `minecraft_version=26.3`；NeoForge `neo_version=26.3.0.22-beta`（26.3.x 整条线仍是 **beta**），
+**Pinned versions (26.3):** `minecraft_version=26.3`；NeoForge `neo_version=26.3.0.22-beta`（26.3.x 整条线仍是 **beta**；
+**2026-12 更新：** 26.3.0.76 起转正，现按 `26.3.0.119` 编译，`neoforge.mods.toml` 声明下限 `neo_min_version=26.3.0.76`，beta 不再放行），
 **ModDevGradle `2.0.147`**；Fabric `loader_version=0.19.5`（编译用）+ **`loader_min_version=0.19.3`**（对玩家声明的下限，
 = fabric-api 自身声明的下限），`fabric_api_version=0.161.0+26.3`，`loom_version=1.16.3`（照旧可用）。Gradle 9.4.1、JDK 25、
 zstd-jni `1.5.7-7` 均不变。元数据：`neoforge.mods.toml` minecraft `versionRange="[26.3,26.4)"`；`fabric.mod.json`
@@ -785,3 +789,46 @@ alpha=0）。1.21.6 起文字渲染不再自动补 alpha，这类颜色画出来
   `publish` 钩子写入 `listen=25635 → target=<原版自动挑的端口>` → `LAN world published …, zstd proxy armed`。NeoForge 用同一套 mixin/钩子，
   其局域网界面未单独点测。
 - 服务端每次被客户端探测会留一条 `pipe error … ZstdIOException: Truncated source`：`ZstdProbe` 只发握手就断开，属预期噪音，与 26.3 无关。
+
+## 18. Minecraft 26.4 (Fabric) — 26.3 → 26.4 的增量（登录重写 + 握手 host 带查询属性）
+
+Reference variant: `mods/26.4/zstdnet-fabric`（模板 = `mods/26.3/zstdnet-fabric`）。**NeoForge 26.4 尚未发布**（maven 上没有
+`26.4.*`），所以本次只有 Fabric。26.4 于 2026-12-03 出 **rc-1**（protocol `1073742176` = 快照位 + 352，`java_version` 25），
+正式版未出——先对 RC 编译，正式版一出把 `minecraft_version` 改成 `26.4` 重建即可（jar 名随之从 `zstdnet-26.4-rc-1-fabric-…` 变成
+`zstdnet-26.4-fabric-…`，构建目录同理）。
+
+**Pinned versions (26.4):** `minecraft_version=26.4-rc-1`；`loader_version=0.20.1`（编译用）+ **`loader_min_version=0.20.0`**
+（= fabric-api 0.169.0+26.4 自身声明的下限）；`fabric_api_version=0.169.0+26.4`；**`loom_version=1.19.7` + Gradle 9.8.2**。
+`fabric.mod.json` `"minecraft": ">=26.4- <26.5-"`（尾部 `-` = 含预发布：RC / 正式版 / 26.4.x 都认，26.5 的快照不认；已用 Fabric Loader 的
+`VersionPredicate` 实测）。顺带把 26.3 Fabric 的上限从 `<26.4` 改成 `<26.4-`——semver 里 `26.4-rc.1 < 26.4`，旧写法会让 26.3 的 jar
+认领 26.4 的快照 / RC。Gradle、JDK 25、zstd-jni `1.5.7-7` 之外均不变。
+
+> ★ **Loom / Gradle 必须一起升。** 26.4 的 LWJGL 版本号是 `3.4.3-mojang`，Loom 1.16.3 配置阶段直接
+> `Failed to setup Minecraft, java.lang.NumberFormatException: For input string: "3-mojang"`。而 1.16 之后的 Loom 都抬了 Gradle 下限：
+> 1.17 → 9.5、1.18 → 9.7、**1.19 → 9.8**（Gradle 用 `org.gradle.plugin.api-version` 变体属性拦下：`No matching variant of
+> net.fabricmc:fabric-loom:1.18.4 … api-version '9.7.0'`）。所以 26.4 用 Loom 1.19.7 + `../zstdnet-build/tools/gradle-9.8.2`
+> （从 services.gradle.org 下载并核对 sha256）。其余 26.x 变体保持 Loom 1.16.3 + Gradle 9.4.1 不动。`build-fabric.ps1` /
+> `build-all.ps1` / `scripts/run-regression.ps1` 已为 26.4 指向 9.8.2。
+
+**Vanilla / Fabric API 增量（26.3 → 26.4）**——均已对 26.4-rc-1 的 client.jar 用 `javap` + Vineflower 反编译核对：
+
+| 26.3 | 26.4 | 影响 |
+|---|---|---|
+| 登录：`ClientboundHelloPacket` + RSA/AES，`ServerLoginPacketListenerImpl.authenticatedProfile` | 会话密钥交换（`SessionKeyExchange`，X25519/XDH + 定期换钥 `key-rotation-period-seconds`），`ClientboundKeyPacket` 仍是 login id **1**；字段改名 **`resolvedUserProfile`**；新增 `ClientboundApplyOptionsPacket`(id 6) / `ServerboundOptionsAppliedPacket`；`ClientboundLoginCompressionPacket` → `ClientboundSetupCompressionPacket`（id 仍是 3），**压缩改在 LoginAcknowledged 之后才生效**（LoginFinished 不再是压缩帧） | `ServerLoginPacketListenerImplAccessor` 两个 `@Accessor` 改成 `resolvedUserProfile`（访问器名错了是**运行时**才炸，编译不报）。离线登录仍是 `handleHello → startOfflineClientVerification`（状态 VERIFYING）→ `tick()` 里 `verifyLoginAndFinishConnectionSetup(resolvedUserProfile)`，所以 `PremiumAuthServerLoginMixin` 的 `tick` HEAD 门控 / `handleCustomQueryPacket` 原样可用。**离线模式不加密**（只有 `usesAuthentication()` 才走密钥交换），压缩路径不受影响。`FirstFrameGate` 的「首包 id 0x01 = 加密」判据在 26.4 仍成立（KeyPacket 也是 1）。登录包 id 0/2/3/4（Disconnect/Finished/压缩/自定义查询）不变，所以服务端代理合成的断开提示照常可用 |
+| `ClientIntentionPacket(FriendlyByteBuf)` 构造器内 `readUtf(255)` | **record** + `StreamCodec.composite(…, stringUtf8(1024), …)`，没有 `(FriendlyByteBuf)` 构造器 | `ClientIntentionPacketMixin` **删除**（它只是把原始 host 记进 ThreadLocal；26.4 的 `packet.hostName()` 本身就是完整原始 host，`ServerRealIpHooks.forwardedHostName` 自动回退到它）。host 上限 255 → 1024 |
+| 握手 host 只有主机名（+ `\0` 后缀） | host 可带 **查询属性**：`ServerConnectionDetails.hostForIntentPacket()` = `host?props`。`ServerAddress.parseString("id@host?k=v")` → `_id`（连接 ID）；SRV 等解析后地址不同时还会带 `_o=原始地址`。服务端 `handleIntention` 先 `ServerConnectionDetails.fromIntentPacket(packet)` 按 `'?'` 拆分，再 `acceptsConnection(connection, details)`：`allowed-connection-ids` 非空时只放行 `_id` 在名单里的连接（拒绝时**不发任何包**直接关连接） | 三处：① **common `LocalZstdNet.rewriteHandshakeDestination`** 改写目标主机时保留 `?props`（`extractHandshakeHostQuery`；旧版本 host 里不会有 `'?'`，空串、行为不变，`HandshakeHostQueryTest`）；② 26.4 `ConnectScreenHooks` 改投本地代理时用 `new ServerAddress(host, port, original.getProperties())` 带上属性（`withQueryProperties`），写回 `ServerData.ip` 也保留 `?…`；③ 26.4 `ServerHandshakePacketListenerImplMixin` 用 MixinExtras `@WrapOperation` 包住 `fromIntentPacket`，交给原版解析前去掉 `\0zstdnet-…` 标记（`ServerRealIpHooks.stripZstdnetMarkers`）——否则服务端代理追加的 `\0zstdnet-real-ip=…` 会并进最后一个属性值（`_id=abc\0zstdnet-real-ip=…`），开了连接 ID 的服务器会拒绝所有 ZstdNet 玩家 |
+| `PlayerTabOverlay.extractRenderState(GuiGraphicsExtractor, int, Scoreboard, Objective)` | `extractRenderState(GuiGraphicsExtractor)`，列表内容拆进私有 **`extractContents(…)`**（`onlineMode()` 调用在这里） | `PlayerTabOverlayMixin` 的 `method` 改成 `extractContents`（同样是运行时才炸） |
+| `Screen.extractRenderState(g, mouseX, mouseY, partialTick)`；Fabric `ScreenEvents.AfterExtract(screen, g, mouseX, mouseY, tickDelta)`、`HudElement.extractRenderState(g, deltaTracker)` | 鼠标坐标 / 帧时间改由 `GuiGraphicsExtractor` 自己提供（`mouseX()`/`mouseY()`/`partialTicks()`）：`AfterExtract(screen, g)`、`HudElement.extractRenderState(g)` | `ClientProxyPublisher` 的 HUD lambda、`DisconnectScreenAddon` 的 afterExtract lambda 各少两个参数（仅有的两处编译错误） |
+| `ServerAddress(String, int)` | `ServerAddress(String, int, QueryProperties)` | 薄层只用 `parseString`，不受影响 |
+
+其余 mixin 目标（`Connection#getRemoteAddress`、`MinecraftServer#getCompressionThreshold`、`DedicatedServer#initServer` 的
+`DedicatedServerProperties` 局部变量、`ConnectScreen#startConnecting` 6 参、`DirectJoinServerScreen`/`JoinMultiplayerScreen` 的
+`init`/`keyPressed(KeyEvent)`、`ContainerEventHandler#mouseClicked(MouseButtonEvent,Z)`、`Screen#removed`、`WorldOptionsScreen` 的
+`multiplayerOptions`/`updatePortControlsState`/`hasChanges`/`publish` 方法体、`ClientHandshakePacketListenerImpl#handleCustomQuery`、
+`NetworkServerEntry.serverData`）均逐一核对未变。另外：26.4 新建的专用服 **`white-list=true` 是默认值**（原版改动），测试时记得关。
+
+**Status（2026-12-05）：** `build` 绿（`compileJava` + 共享单测 + dist jar）。**专用服实测**（`runServer`，脚本经 ZstdNet 客户端代理
+→ ZSTD 入口登录）：0 条 mixin 警告/错误；`auto takeover`、阈值强制 1048576、真实 IP 钩子均生效；`allowed-connection-ids=abc` 下
+`?_id=abc` 放行并走完离线登录（SetupCompression → LoginFinished），`_id=wrong` / 无 ID 被拒；`online-mode=true` 时收到内置正版验证的
+`zstdnet:auth/<nonce>` 自定义查询。**客户端界面（接管连接、断开界面诊断行与按钮、HUD、Tab 头像、局域网 Zstd 端口框）未实测**，
+需要真人点测。

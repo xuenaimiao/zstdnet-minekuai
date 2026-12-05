@@ -43,8 +43,9 @@ Raw: 189.07 GB (4.8MB/s) | Zstd: 10.28 GB (303.7KB/s) | Ratio: 5.44% | Conns: 8
 推荐客户端和服务端都安装本模组。
 
 - 当前仓库已同步支持：
-  Forge 1.18.2、Forge 1.19.2、Forge 1.20.1、NeoForge 1.20.1、NeoForge 1.21.1、Fabric 1.20.1、Fabric 1.20.4、Fabric 1.21.1、NeoForge 1.21.11、Fabric 1.21.11、NeoForge 26.1、Fabric 26.1、NeoForge 26.2、Fabric 26.2、NeoForge 26.3、Fabric 26.3
-  （26.1 构建覆盖整个 26.1.x 线，即 26.1.1 / 26.1.2；26.2 构建覆盖 26.2.x；26.3 构建覆盖 26.3.x；均需要 Java 25。NeoForge 26.2.x / 26.3.x 目前仍为 beta）
+  Forge 1.18.2、Forge 1.19.2、Forge 1.20.1、NeoForge 1.20.1、NeoForge 1.21.1、Fabric 1.20.1、Fabric 1.20.4、Fabric 1.21.1、NeoForge 1.21.11、Fabric 1.21.11、NeoForge 26.1、Fabric 26.1、NeoForge 26.2、Fabric 26.2、NeoForge 26.3、Fabric 26.3、Fabric 26.4
+  （26.1 构建覆盖整个 26.1.x 线，即 26.1.1 / 26.1.2；26.2 构建覆盖 26.2.x；26.3 构建覆盖 26.3.x；均需要 Java 25。NeoForge 26.2 / 26.3 已转正：需要 NeoForge ≥ 26.2.0.57 / ≥ 26.3.0.76，更早的 beta 不再支持）
+  （Fabric 26.4 目前按 26.4-rc-1 构建，覆盖 26.4 的 RC 与正式版、26.4.x；26.4 的 NeoForge 尚未发布）
   （1.21.11 需要 Java 21；该构建只覆盖 1.21.11 本身，不兼容 1.21.9 / 1.21.10）
   （Fabric 1.20.4 构建同时覆盖 1.20.3——两者映射一致；1.20.2 与 1.20.5+ 不兼容，请勿混用）
   （1.18.2 为 Forge 专属；其实体级变换收益自动退化为版本无关的去交错，详见下文「实体包流变换」）
@@ -107,7 +108,7 @@ ZstdNet 现在可以**内置**正版账号验证：在登录阶段用一条自�
 - 拒绝时写明真实原因：ZN-A03「账号未通过正版验证」（strict 模式，附重新登录 / 离线账号 / 皮肤站不对等说明）、ZN-A02「无法连接会话服务器」（服务器侧问题，不是你的账号）。客户端也不再吞掉启动器 `joinServer` 的报错（会话无效 / 过期等），会记 WARN 日志并显示在断开界面。
 - 与 LuckPerms 等权限系统兼容：正版换档已提前到权限系统读取登录 UUID <b>之前</b>完成，正版玩家进服不会再因 UUID 时序冲突被误踢「无效的玩家数据」（此前混合端如 Arclight + LuckPerms + 外置登录会触发）。**Forge / NeoForge / Fabric 各加载器均已覆盖**（Fabric 走 mixin 门控，其余走 coremod）。
 
-> **全部模组加载器已内置该功能**：Fabric、Forge、NeoForge（1.18.2 ~ 26.3，详见仓库 `PREMIUM_VERIFICATION.md`）。**Bukkit/Spigot 插件端暂不支持**（独立代理无法挂钩 MC 登录），插件端请仍把后端设 `online-mode=false`（如需保留正版身份可搭配 [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid)）。**Velocity 插件支持**（挂钩的是 Velocity 自己的登录流程，见下方「[Velocity 代理端（群组服）](#velocity-代理端群组服)」）。ZstdNet 不会在无法验证的加载器上擅自把后端改成离线。
+> **全部模组加载器已内置该功能**：Fabric、Forge、NeoForge（1.18.2 ~ 26.4，详见仓库 `PREMIUM_VERIFICATION.md`）。**Bukkit/Spigot 插件端暂不支持**（独立代理无法挂钩 MC 登录），插件端请仍把后端设 `online-mode=false`（如需保留正版身份可搭配 [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid)）。**Velocity 插件支持**（挂钩的是 Velocity 自己的登录流程，见下方「[Velocity 代理端（群组服）](#velocity-代理端群组服)」）。ZstdNet 不会在无法验证的加载器上擅自把后端改成离线。
 >
 > 注意：开启内置验证后，被验证玩家会用正版 UUID，原离线 `playerdata` 不会自动迁移（与任何离线→在线切换相同）。
 

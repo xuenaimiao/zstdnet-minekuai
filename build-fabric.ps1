@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('1.19.3', '1.20.1', '1.20.4', '1.21.1', '1.21.11', '26.1', '26.2', '26.3')]
+    [ValidateSet('1.19.3', '1.20.1', '1.20.4', '1.21.1', '1.21.11', '26.1', '26.2', '26.3', '26.4')]
     [string]$MinecraftVersion = '1.21.1'
 )
 
@@ -26,6 +26,8 @@ switch ($MinecraftVersion) {
     '26.1'   { $jdk = 25; $gradleDir = 'tools\gradle-9.4.1' }
     '26.2'   { $jdk = 25; $gradleDir = 'tools\gradle-9.4.1' }
     '26.3'   { $jdk = 25; $gradleDir = 'tools\gradle-9.4.1' }
+    # 26.4 needs Loom 1.19 (Loom 1.16 cannot parse the '3.4.3-mojang' LWJGL version) and Loom 1.19 needs Gradle 9.8+
+    '26.4'   { $jdk = 25; $gradleDir = 'tools\gradle-9.8.2' }
     default  { throw "Unsupported Fabric target: $MinecraftVersion" }
 }
 $javaHome = Resolve-ZstdnetJdk $jdk

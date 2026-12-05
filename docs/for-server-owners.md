@@ -32,7 +32,7 @@ online-mode=false
 - `online-mode=false`：关闭后端的正版验证（代理转发场景需要）。
 - `network-compression-threshold`：**不用管**，ZstdNet 启动时会自动接管这一项。
 
-> **想要内置正版验证（全部模组加载器已支持：Fabric + Forge + NeoForge，1.18.2 ~ 26.3）**：直接把 `online-mode=true` 即可——ZstdNet 默认 `premium_verification=auto` 会自动开启验证并在运行时把后端切到离线以保住压缩（不改你磁盘上的 `online-mode`），正版玩家保留真实 UUID/皮肤，无需再装 TrueUUID。曾正版进服的名字若验证失败会被「正版身份保护」拦下（提示重新登录启动器），玩家也可在断开界面点「改用离线身份进入（全新档案）」自助解除（原存档不带过来；不想开放就设 `premium_uuid_guard_self_service=false`）。详见仓库 `PREMIUM_VERIFICATION.md`。
+> **想要内置正版验证（全部模组加载器已支持：Fabric + Forge + NeoForge，1.18.2 ~ 26.4）**：直接把 `online-mode=true` 即可——ZstdNet 默认 `premium_verification=auto` 会自动开启验证并在运行时把后端切到离线以保住压缩（不改你磁盘上的 `online-mode`），正版玩家保留真实 UUID/皮肤，无需再装 TrueUUID。曾正版进服的名字若验证失败会被「正版身份保护」拦下（提示重新登录启动器），玩家也可在断开界面点「改用离线身份进入（全新档案）」自助解除（原存档不带过来；不想开放就设 `premium_uuid_guard_self_service=false`）。详见仓库 `PREMIUM_VERIFICATION.md`。
 >
 > 若仍想纯离线运行，把 `online-mode=false` 即可（或设 `premium_verification=off`）。**Bukkit/Spigot 插件端**暂不支持内置验证（独立代理无法挂钩 MC 登录），如需保留正版身份可在后端额外搭配 [TrueUUID](https://www.curseforge.com/minecraft/mc-mods/trueuuid) 等。**Velocity 插件**则支持（见 [D. Velocity 群组服](#d-velocity-群组服)）。
 

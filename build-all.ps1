@@ -1,4 +1,4 @@
-# build-all.ps1 - Build all 20 ZstdNet variants in one pass into ../zstdnet-build/dist/
+# build-all.ps1 - Build all 21 ZstdNet variants in one pass into ../zstdnet-build/dist/
 #
 # What this does that the per-loader build-*.ps1 scripts do not:
 #   Runs every variant serially, never aborts on a single failure, prints a summary
@@ -8,7 +8,7 @@
 # $env:ZSTDNET_JDK8 / ZSTDNET_JDK17 / ZSTDNET_JDK21 / ZSTDNET_JDK25).
 #
 # Usage:
-#   .\build-all.ps1                                 # all 20
+#   .\build-all.ps1                                 # all 21
 #   .\build-all.ps1 -Only bukkit                    # only the given key(s)
 #   .\build-all.ps1 -Only forge-1.20.1,fabric-26.1
 #   .\build-all.ps1 -DryRun                         # plan only, do not build
@@ -38,6 +38,7 @@ $gradles = @{
     '7.6.4' = Join-Path $buildRoot 'tools\gradle-7.6.4\bin\gradle.bat'
     '8.8'   = Join-Path $buildRoot 'tools\gradle-8.8\bin\gradle.bat'
     '9.4.1' = Join-Path $buildRoot 'tools\gradle-9.4.1\bin\gradle.bat'
+    '9.8.2' = Join-Path $buildRoot 'tools\gradle-9.8.2\bin\gradle.bat'
 }
 
 # Variant table: key / project path / JDK / Gradle / project-cache dir (reuses existing cache)
@@ -61,6 +62,8 @@ $variants = @(
     @{ key='fabric-26.2';     proj='mods\26.2\zstdnet-fabric';     jdk='25'; gradle='9.4.1'; cache='zstdnet-fabric-26.2' }
     @{ key='neoforge-26.3';   proj='mods\26.3\zstdnet-neoforge';   jdk='25'; gradle='9.4.1'; cache='zstdnet-neoforge-26.3' }
     @{ key='fabric-26.3';     proj='mods\26.3\zstdnet-fabric';     jdk='25'; gradle='9.4.1'; cache='zstdnet-fabric-26.3' }
+    # 26.4 Fabric: Loom 1.19 -> Gradle 9.8.2 (no NeoForge 26.4 yet)
+    @{ key='fabric-26.4';     proj='mods\26.4\zstdnet-fabric';     jdk='25'; gradle='9.8.2'; cache='zstdnet-fabric-26.4' }
     @{ key='bukkit';          proj='mods\bukkit\zstdnet-bukkit';   jdk='17'; gradle='8.8';   cache='zstdnet-bukkit' }
     @{ key='velocity';        proj='mods\velocity\zstdnet-velocity'; jdk='17'; gradle='8.8'; cache='zstdnet-velocity' }
 )
