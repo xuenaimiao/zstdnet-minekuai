@@ -94,11 +94,11 @@ public final class ClientProxyPublisher {
     private static final int PORT_TEXT_NORMAL = 0xFFE0E0E0;
     private static final int PORT_TEXT_INVALID = 0xFFFF5555;
     private static final int HUD_SERVER_BACKGROUND = 0x90241208;
-    private static final int HUD_SERVER_TITLE = 0xFFE1A3;
-    private static final int HUD_SERVER_TEXT = 0xFFD08A;
+    private static final int HUD_SERVER_TITLE = 0xFFFFE1A3;
+    private static final int HUD_SERVER_TEXT = 0xFFFFD08A;
     private static final int HUD_CLIENT_BACKGROUND = 0x90081224;
-    private static final int HUD_CLIENT_TITLE = 0xA8E6FF;
-    private static final int HUD_CLIENT_TEXT = 0x8FD3FF;
+    private static final int HUD_CLIENT_TITLE = 0xFFA8E6FF;
+    private static final int HUD_CLIENT_TEXT = 0xFF8FD3FF;
     private static final long REMOTE_HUD_SNAPSHOT_TTL_MS = 3000L;
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final ClientProxyPublisher INSTANCE = new ClientProxyPublisher();
@@ -365,7 +365,7 @@ public final class ClientProxyPublisher {
         }
         int y = 8;
 
-        y = renderHudPanel(gui, minecraft, y, Branding.HUD_LINES, 0x90123A12, 0xFFE066, 0xC8F0A0);
+        y = renderHudPanel(gui, minecraft, y, Branding.HUD_LINES, 0x90123A12, 0xFFFFE066, 0xFFC8F0A0);
 
         if (hostSnapshot != null) {
             if (hudRefresh || cachedHostLines == null) {
@@ -509,7 +509,7 @@ public final class ClientProxyPublisher {
         syncShareToLanState(state);
         int labelX = state.zstdPortEdit.getX();
         int labelY = state.zstdPortEdit.getY() - 10;
-        gui.text(Minecraft.getInstance().font, ZSTD_PORT_LABEL, labelX, labelY, 0xFFFFFF);
+        gui.text(Minecraft.getInstance().font, ZSTD_PORT_LABEL, labelX, labelY, 0xFFFFFFFF);
     }
 
     private void ensureShareToLanWidgetAttached(ShareToLanScreen shareToLanScreen) {
