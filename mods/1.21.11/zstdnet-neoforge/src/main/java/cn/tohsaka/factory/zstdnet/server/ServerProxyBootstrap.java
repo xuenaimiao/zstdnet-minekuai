@@ -72,6 +72,8 @@ public final class ServerProxyBootstrap {
         NeoForge.EVENT_BUS.addListener(ServerProxyBootstrap::onServerTick);
         NeoForge.EVENT_BUS.addListener(ServerProxyBootstrap::onPlayerLoggedIn);
         LOGGER.info("zstdnet server bootstrap initialized");
+        // 专用服：mod 初始化时就提前监听公网入口，服务器启动完成前进来的玩家会看到「服务器正在启动」而不是被误报成没装 ZstdNet。
+        RUNTIME.prepareEarlyEntry();
     }
 
     /** 当前生效的语音端口计划（供 VoicePortSync 下发给客户端）。 */
@@ -132,12 +134,15 @@ public final class ServerProxyBootstrap {
         publishedLanPort = -1;
         activeLanPort = -1;
         lastHudSyncMillis = 0L;
-        RUNTIME.stop();
+        // 专用服关服期间保留监听，进来的玩家看到「服务器正在关闭或重启」；LAN 等情况等同 stop()。
+        RUNTIME.beginShutdown();
         LanBroadcaster.stop();
         DedicatedServerAutoPort.clear();
     }
 
     private static void onServerTick(ServerTickEvent.Post event) {
+        // 主线程心跳：服务器卡死时代理据此如实告诉进服玩家「主线程已 N 秒没有响应」。
+        ServerHealth.heartbeat();
         MinecraftServer server = event.getServer();
         if (server == null) {
             return;

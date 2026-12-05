@@ -33,6 +33,11 @@ public final class PacketIo {
         return readFully(in, length);
     }
 
+    /** 给包体加上 VarInt 包长前缀，得到可直接写入 socket 的完整包字节。 */
+    public static byte[] framePacket(byte[] payload) {
+        return ByteArrayOps.concat(VarIntCodec.encode(payload.length), payload);
+    }
+
     public static void writePacket(OutputStream out, byte[] payload) throws IOException {
         out.write(VarIntCodec.encode(payload.length));
         if (payload.length > 0) {

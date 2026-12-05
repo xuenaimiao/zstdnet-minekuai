@@ -22,6 +22,7 @@
 package cn.tohsaka.factory.zstdnet;
 
 import cn.tohsaka.factory.zstdnet.client.ClientProxyPublisher;
+import cn.tohsaka.factory.zstdnet.client.DisconnectScreenAddon;
 import cn.tohsaka.factory.zstdnet.network.DictionarySync;
 import cn.tohsaka.factory.zstdnet.network.LanCompressionSync;
 import cn.tohsaka.factory.zstdnet.network.VoicePortSync;
@@ -52,6 +53,7 @@ public class Zstdnet {
         Platforms.set(new ForgePlatform());
         if (FMLEnvironment.dist == Dist.CLIENT) {
             ClientProxyPublisher.init();
+            DisconnectScreenAddon.init();
         }
         LanCompressionSync.init();
         DictionarySync.init();

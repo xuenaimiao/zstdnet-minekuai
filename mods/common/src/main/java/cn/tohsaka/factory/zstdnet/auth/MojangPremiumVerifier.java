@@ -70,25 +70,81 @@ public final class MojangPremiumVerifier {
         String clientIp,
         SessionFetcher fetcher
     ) {
+        return verifyDetailed(sessionBase, username, serverId, clientIp, fetcher).profile();
+    }
+
+    /** 核验失败的成因：决定拒绝文案说「你的账号会话问题」还是「验证服务器 / 服务器网络问题」。 */
+    public enum Failure {
+        /** 核验通过。 */
+        NONE,
+        /** 会话服明确答复「该玩家没有在本次 serverId 下登记」（204 / 空体）：离线账号、启动器会话过期、皮肤站不匹配。 */
+        NOT_JOINED,
+        /** 会话服连不上 / 超时 / 5xx / 回了无法解析的内容：验证服务器或服务器网络的问题，不是玩家账号的问题。 */
+        SERVICE_ERROR
+    }
+
+    /** 详细核验结果：档案（失败为 null）+ 失败成因 + 一行详情（给日志与玩家看的证据）。 */
+    public static final class Outcome {
+        private final VerifiedProfile profile;
+        private final Failure failure;
+        private final String detail;
+
+        Outcome(VerifiedProfile profile, Failure failure, String detail) {
+            this.profile = profile;
+            this.failure = failure;
+            this.detail = detail;
+        }
+
+        public VerifiedProfile profile() {
+            return profile;
+        }
+
+        public Failure failure() {
+            return failure;
+        }
+
+        public String detail() {
+            return detail;
+        }
+    }
+
+    public static Outcome verifyDetailed(
+        String sessionBase,
+        String username,
+        String serverId,
+        String clientIp,
+        SessionFetcher fetcher
+    ) {
         if (username == null || username.trim().isEmpty() || serverId == null || serverId.trim().isEmpty()) {
-            return null;
+            return new Outcome(null, Failure.NOT_JOINED, "missing username or serverId");
         }
         String base = (sessionBase == null || sessionBase.trim().isEmpty()) ? MOJANG_SESSION_BASE : sessionBase.trim();
         if (base.endsWith("/")) {
             base = base.substring(0, base.length() - 1);
         }
 
-        SessionFetcher.Response response = fetchQuietly(fetcher, hasJoinedUrl(base, username, serverId, clientIp));
+        String[] error = new String[1];
+        SessionFetcher.Response response = fetchQuietly(fetcher, hasJoinedUrl(base, username, serverId, clientIp), error);
         if (response != null && isPathMiss(response.status()) && !base.contains("/sessionserver")) {
             // authlib-injector 皮肤站惯例给的是 API 根地址（如 https://littleskin.cn/api/yggdrasil），
             // 其会话服在 <根>/sessionserver 下 → 直连 404/405 时自动补路径重试，管理员少踩一坑。
-            response = fetchQuietly(fetcher, hasJoinedUrl(base + "/sessionserver", username, serverId, clientIp));
+            base = base + "/sessionserver";
+            response = fetchQuietly(fetcher, hasJoinedUrl(base, username, serverId, clientIp), error);
         }
-        if (response == null || response.status() != 200 || response.body() == null || response.body().trim().isEmpty()) {
-            // 204 / 空体 = 会话服未确认该玩家在此 serverId 下完成 join → 未通过。
-            return null;
+        if (response == null) {
+            return new Outcome(null, Failure.SERVICE_ERROR, base + ": " + (error[0] == null ? "no response" : error[0]));
         }
-        return parse(response.body());
+        if (response.status() == 200 && response.body() != null && !response.body().trim().isEmpty()) {
+            VerifiedProfile profile = parse(response.body());
+            return profile != null
+                ? new Outcome(profile, Failure.NONE, null)
+                : new Outcome(null, Failure.SERVICE_ERROR, base + ": unparseable hasJoined response");
+        }
+        if (response.status() == 200 || response.status() == 204) {
+            // 204 / 空体 = 会话服未确认该玩家在此 serverId 下完成 join → 未通过（玩家侧会话问题）。
+            return new Outcome(null, Failure.NOT_JOINED, base + ": HTTP " + response.status() + " (session not confirmed)");
+        }
+        return new Outcome(null, Failure.SERVICE_ERROR, base + ": HTTP " + response.status());
     }
 
     /** 拼 {@code hasJoined} 查询 URL。 */
@@ -105,10 +161,13 @@ public final class MojangPremiumVerifier {
     }
 
     /** 网络/协议异常归一为 {@code null}（未通过）。 */
-    private static SessionFetcher.Response fetchQuietly(SessionFetcher fetcher, String url) {
+    private static SessionFetcher.Response fetchQuietly(SessionFetcher fetcher, String url, String[] errorOut) {
         try {
             return fetcher.get(url);
         } catch (Exception e) {
+            if (errorOut != null) {
+                errorOut[0] = e.toString();
+            }
             return null;
         }
     }

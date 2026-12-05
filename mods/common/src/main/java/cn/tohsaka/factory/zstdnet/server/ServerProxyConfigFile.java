@@ -90,14 +90,17 @@ public final class ServerProxyConfigFile {
         "max_rate_per_conn_bps",
         "max_rate_global_bps",
         "burst_bytes",
-        "trust_proxy_protocol",
+        "proxy_protocol",
         "trusted_proxy_ips",
+        "startup_notice",
+        "freeze_notice_after",
         "real_ip_forwarding",
         "premium_verification",
         "premium_verification_mode",
         "premium_session_server",
         "premium_pass_real_ip",
-        "premium_uuid_guard"
+        "premium_uuid_guard",
+        "premium_uuid_guard_self_service"
     )));
     private static final String DEFAULT_PREMIUM_VERIFICATION = "auto";
     private static final String DEFAULT_PREMIUM_VERIFICATION_MODE = "lenient";
@@ -204,6 +207,10 @@ public final class ServerProxyConfigFile {
     /** 正版身份保护：曾正版进服的玩家名验证失败时拒绝而非静默降级离线（默认开启）。 */
     public static boolean readPremiumUuidGuard() {
         return Boolean.parseBoolean(loadProperties().getProperty("premium_uuid_guard", "true").trim());
+    }
+
+    public static boolean readPremiumGuardSelfService() {
+        return Boolean.parseBoolean(loadProperties().getProperty("premium_uuid_guard_self_service", "true").trim());
     }
 
     public static void writeListenPort(int port) throws IOException {
@@ -336,6 +343,8 @@ public final class ServerProxyConfigFile {
             props.setProperty("voice_chat_passthrough", "true");
             props.setProperty("voice_chat_listen", DEFAULT_VOICE_CHAT_LISTEN);
             props.setProperty("voice_chat_target", defaultVoiceChatTarget());
+            // 新安装默认混合模式：本机 frp 带 PROXY 头的连接还原真实 IP，直连照常进服（issue #2）。
+            props.setProperty("proxy_protocol", "optional");
             return props;
         }
 
@@ -356,6 +365,12 @@ public final class ServerProxyConfigFile {
         }
 
         props.remove("allow_raw_login");
+        // 旧键 trust_proxy_protocol → 新键 proxy_protocol：老配置保持原行为（true=required，false=off），之后只写新键。
+        if (props.getProperty("proxy_protocol") == null || props.getProperty("proxy_protocol").trim().isEmpty()) {
+            boolean legacyTrust = Boolean.parseBoolean(props.getProperty("trust_proxy_protocol", "false").trim());
+            props.setProperty("proxy_protocol", legacyTrust ? "required" : "off");
+        }
+        props.remove("trust_proxy_protocol");
         props.putIfAbsent("enabled", "true");
         props.putIfAbsent("auto_takeover", "true");
         props.putIfAbsent("listen", DEFAULT_LISTEN_HOST + ":" + DEFAULT_ZSTD_PORT);
@@ -396,14 +411,16 @@ public final class ServerProxyConfigFile {
         props.putIfAbsent("max_rate_per_conn_bps", "0");
         props.putIfAbsent("max_rate_global_bps", "0");
         props.putIfAbsent("burst_bytes", "262144");
-        props.putIfAbsent("trust_proxy_protocol", "false");
         props.putIfAbsent("trusted_proxy_ips", DEFAULT_TRUSTED_PROXY_IPS);
+        props.putIfAbsent("startup_notice", "true");
+        props.putIfAbsent("freeze_notice_after", "10s");
         props.putIfAbsent("real_ip_forwarding", "true");
         props.putIfAbsent("premium_verification", DEFAULT_PREMIUM_VERIFICATION);
         props.putIfAbsent("premium_verification_mode", DEFAULT_PREMIUM_VERIFICATION_MODE);
         props.putIfAbsent("premium_session_server", "");
         props.putIfAbsent("premium_pass_real_ip", "false");
         props.putIfAbsent("premium_uuid_guard", "true");
+        props.putIfAbsent("premium_uuid_guard_self_service", "true");
         return props;
     }
 
@@ -522,6 +539,14 @@ public final class ServerProxyConfigFile {
         appendLine(builder, "#   原先绑定正版 UUID 的存档，玩家侧表现为背包/进度被清空。", lineSeparator);
         appendLine(builder, "# 已验证名单自动维护于本文件同目录的 zstdnet-premium-players.properties，删除条目即解除对应玩家的保护。", lineSeparator);
         appendLine(builder, "premium_uuid_guard=" + props.getProperty("premium_uuid_guard"), lineSeparator);
+        appendLine(builder, "", lineSeparator);
+
+        appendLine(builder, "# 被正版身份保护拦下的玩家能否自助解除。默认 true。", lineSeparator);
+        appendLine(builder, "# 开启后：拒绝界面会出现「改用离线身份进入」按钮，玩家点击即以全新的离线档案进入（原正版存档不会带过来，", lineSeparator);
+        appendLine(builder, "#   也绝不会让离线账号沿用正版 UUID），并自动删除该名的正版记录，无需服主手动改文件。", lineSeparator);
+        appendLine(builder, "# 注意：按钮对任何人都可用，冒名者也能以离线档案顶着该名字进服（拿不到原存档）。想严格防冒名请改成 false，", lineSeparator);
+        appendLine(builder, "#   此时只能由管理员删除 zstdnet-premium-players.properties 中的条目来解除。", lineSeparator);
+        appendLine(builder, "premium_uuid_guard_self_service=" + props.getProperty("premium_uuid_guard_self_service"), lineSeparator);
         appendLine(builder, "", lineSeparator);
 
         appendLine(builder, "# 核验时是否把玩家真实 IP 一并交给会话服（类似 prevent-proxy-connections）。默认 false。", lineSeparator);
@@ -708,16 +733,29 @@ public final class ServerProxyConfigFile {
         appendLine(builder, "burst_bytes=" + props.getProperty("burst_bytes"), lineSeparator);
         appendLine(builder, "", lineSeparator);
 
-        appendLine(builder, "# 如果玩家是通过 frp / 反代进服，并且你想让后端看到玩家真实 IP，就改成 true。", lineSeparator);
-        appendLine(builder, "# 普通直连、本机测试、局域网、公网直连都保持 false。", lineSeparator);
-        appendLine(builder, "# 改成 true 后，直接连 zstdnet 入口端口但不带 PROXY v2 头的连接会被拒绝。", lineSeparator);
-        appendLine(builder, "trust_proxy_protocol=" + props.getProperty("trust_proxy_protocol"), lineSeparator);
+        appendLine(builder, "# frp / 反代发来的 PROXY protocol 头（v1 / v2 都支持）怎么处理，用来还原玩家真实 IP：", lineSeparator);
+        appendLine(builder, "#   off      = 不采信（头会被剥掉，来源按连接地址算）。", lineSeparator);
+        appendLine(builder, "#   optional = 混合模式（推荐）：trusted_proxy_ips 里的机器带头就用头里的真实 IP，不带头照常当直连；", lineSeparator);
+        appendLine(builder, "#              名单外的机器即使带头也不采信（防伪造），但不会断开。frp 与 Natter/局域网直连可共用一个端口。", lineSeparator);
+        appendLine(builder, "#   required = 强制：只接受名单内且带头的连接，其余一律拒绝（等同旧版 trust_proxy_protocol=true）。", lineSeparator);
+        appendLine(builder, "proxy_protocol=" + props.getProperty("proxy_protocol"), lineSeparator);
         appendLine(builder, "", lineSeparator);
 
-        appendLine(builder, "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。", lineSeparator);
-        appendLine(builder, "# frpc 和服务端在同一台机器时不用改，保持 127.0.0.1 即可。", lineSeparator);
-        appendLine(builder, "# 如果 frpc 在另一台机器，就填那台机器连接到本服务器时使用的内网 IP。", lineSeparator);
+        appendLine(builder, "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。逗号分隔，支持单个 IP 和 CIDR（IPv4 / IPv6），", lineSeparator);
+        appendLine(builder, "# 例如：127.0.0.1,::1,192.168.1.0/24。frpc 和服务端在同一台机器时保持默认即可；", lineSeparator);
+        appendLine(builder, "# frpc 在另一台机器时，填那台机器连到本服务器时使用的 IP 或网段。只认字面 IP，不解析域名。", lineSeparator);
         appendLine(builder, "trusted_proxy_ips=" + props.getProperty("trusted_proxy_ips"), lineSeparator);
+        appendLine(builder, "", lineSeparator);
+
+        appendLine(builder, "# 服务器状态提示。true 时 zstdnet 会在服务器启动早期就监听入口端口：启动完成前进来的玩家看到", lineSeparator);
+        appendLine(builder, "# 「服务器正在启动（已用 x）」，关服过程中看到「服务器正在关闭或重启」，服务器列表也会显示对应状态，", lineSeparator);
+        appendLine(builder, "# 而不是被误报成「没装 ZstdNet」。插件端同样生效。false = 关闭这些提示，恢复旧行为。", lineSeparator);
+        appendLine(builder, "startup_notice=" + props.getProperty("startup_notice"), lineSeparator);
+        appendLine(builder, "", lineSeparator);
+
+        appendLine(builder, "# 服务器主线程停滞多久后，把「服务器主线程已 N 秒没有响应」如实告诉正在进服的玩家", lineSeparator);
+        appendLine(builder, "#（只在后端一直没回应时才说，后端只要有回应就照常放行）。0 = 关闭。默认 10s。", lineSeparator);
+        appendLine(builder, "freeze_notice_after=" + props.getProperty("freeze_notice_after"), lineSeparator);
         appendLine(builder, "", lineSeparator);
 
         appendLine(builder, "# 【插件端专用】是否把「经 zstd 代理进来的玩家」在后端还原成真实 IP。默认 true。", lineSeparator);
@@ -731,7 +769,8 @@ public final class ServerProxyConfigFile {
 
         LinkedHashSet<String> extraKeys = new LinkedHashSet<>();
         for (String key : rawProps.stringPropertyNames()) {
-            if (!KNOWN_KEYS.contains(key) && !"allow_raw_login".equals(key) && !isCommentFragmentKey(key, rawProps.getProperty(key, ""))) {
+            if (!KNOWN_KEYS.contains(key) && !"allow_raw_login".equals(key) && !"trust_proxy_protocol".equals(key)
+                && !isCommentFragmentKey(key, rawProps.getProperty(key, ""))) {
                 extraKeys.add(key);
             }
         }

@@ -70,8 +70,16 @@ public final class ServerProxyBootstrap {
         backendPort = Bukkit.getServer().getPort();
 
         ensureConfig(backendPort);
-        RUNTIME.start(backendPort);
+        if (serverAlreadyLoaded()) {
+            // 运行中被插件管理器（PlugMan 等）单独加载：服务器早已启动完成，直接按正常状态启动。
+            RUNTIME.start(backendPort);
+        } else {
+            // load: STARTUP —— 世界加载前就开始监听：启动完成前进来的玩家会看到「服务器正在启动（已用 x）」，
+            // 服务器列表也显示「启动中」，而不是连不上 / 被误报成没装 ZstdNet。ServerLoadEvent 时转为正常转发。
+            RUNTIME.startDuringBoot(backendPort);
+        }
         logProxyState("started");
+        startHeartbeat(pl);
 
         // 用独立守护线程轮询配置磁盘变更：代理 start/stop 自带 lifecycleLock，tick() 只触碰 RUNTIME 与 logger、
         // 不触碰任何 Bukkit API，因此与服务端线程模型无关——Spigot/Paper/Purpur/Folia/混合端 全部通用，
@@ -83,6 +91,47 @@ public final class ServerProxyBootstrap {
         });
         watcher = watcherExec.scheduleWithFixedDelay(
             ServerProxyBootstrap::tick, WATCH_INTERVAL_SECONDS, WATCH_INTERVAL_SECONDS, TimeUnit.SECONDS);
+    }
+
+    /** 服务器启动完成（ServerLoadEvent）：结束「启动中」提示，按最新语音插件配置重算 UDP 转发。 */
+    public static void onServerLoaded() {
+        RUNTIME.markServerReady();
+        logger.info("[zstdnet] server finished loading; the proxy now forwards players to the backend.");
+    }
+
+    /** onEnable 时服务器是否早已启动完成（STARTUP 阶段还没有任何世界）。 */
+    public static boolean serverAlreadyLoaded() {
+        try {
+            return !Bukkit.getWorlds().isEmpty();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 主线程心跳（每 tick 一次）：服务器卡死时代理据此如实告诉进服玩家「主线程已 N 秒没有响应」。
+     * Folia 没有全局主线程、也移除了旧调度器，改用 GlobalRegionScheduler（反射调用，编译期不依赖 Folia API）；
+     * 两种都挂不上时只是没有卡死提示，绝不会误判（见 ServerHealth.stalledMillis）。
+     */
+    private static void startHeartbeat(Plugin pl) {
+        try {
+            Class.forName("io.papermc.paper.threadedregions.RegionizedServer");
+            Object scheduler = Bukkit.class.getMethod("getGlobalRegionScheduler").invoke(null);
+            java.util.function.Consumer<Object> task = ignored -> ServerHealth.heartbeat();
+            scheduler.getClass().getMethod("runAtFixedRate", Plugin.class, java.util.function.Consumer.class, long.class, long.class)
+                .invoke(scheduler, pl, task, 1L, 1L);
+            return;
+        } catch (ClassNotFoundException notFolia) {
+            // 非 Folia：走普通调度器。
+        } catch (Throwable e) {
+            logger.info("[zstdnet] main-thread heartbeat unavailable on this server (" + e + "); freeze notices are disabled.");
+            return;
+        }
+        try {
+            Bukkit.getScheduler().runTaskTimer(pl, ServerHealth::heartbeat, 1L, 1L);
+        } catch (Throwable e) {
+            logger.info("[zstdnet] main-thread heartbeat unavailable on this server (" + e + "); freeze notices are disabled.");
+        }
     }
 
     /**
@@ -105,7 +154,23 @@ public final class ServerProxyBootstrap {
             watcherExec.shutdownNow();
             watcherExec = null;
         }
-        RUNTIME.stop();
+        if (isServerStopping()) {
+            // 整服关闭：保留监听到 JVM 退出，期间进来的玩家看到「服务器正在关闭或重启」。
+            RUNTIME.beginShutdown();
+        } else {
+            // 仅本插件被卸载 / 重载（/reload、插件管理器）：必须立刻释放端口，否则重新启用时绑不上。
+            RUNTIME.stop();
+        }
+    }
+
+    /** Paper 的 Bukkit.isStopping()（Spigot 没有该 API，按「非整服关闭」处理）。 */
+    private static boolean isServerStopping() {
+        try {
+            Object value = Bukkit.class.getMethod("isStopping").invoke(null);
+            return value instanceof Boolean && (Boolean) value;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void ensureConfig(int backend) {
@@ -138,11 +203,20 @@ public final class ServerProxyBootstrap {
             if (RUNTIME.configChangedOnDisk()) {
                 logger.info("[zstdnet] config changed on disk, reloading proxy.");
                 RUNTIME.stop();
-                RUNTIME.start(backendPort);
+                startForCurrentPhase();
                 logProxyState("reloaded");
             }
         } catch (RuntimeException e) {
             logger.warning("[zstdnet] config reload failed: " + e);
+        }
+    }
+
+    /** 重启代理时保持当前生命周期阶段（启动中重载不能把服务器误标成「已启动」）。 */
+    private static void startForCurrentPhase() {
+        if (ServerHealth.phase() == ServerHealth.Phase.STARTING) {
+            RUNTIME.startDuringBoot(backendPort);
+        } else {
+            RUNTIME.start(backendPort);
         }
     }
 
@@ -195,7 +269,7 @@ public final class ServerProxyBootstrap {
             case "status" -> sendStatus(sender);
             case "reload" -> {
                 RUNTIME.stop();
-                RUNTIME.start(backendPort);
+                startForCurrentPhase();
                 sender.sendMessage(RUNTIME.isRunning()
                     ? "§a[ZstdNet] proxy reloaded."
                     : "§c[ZstdNet] reload failed; check the config and console log.");
@@ -204,7 +278,7 @@ public final class ServerProxyBootstrap {
                 if (RUNTIME.isRunning()) {
                     sender.sendMessage("§e[ZstdNet] proxy already running.");
                 } else {
-                    RUNTIME.start(backendPort);
+                    startForCurrentPhase();
                     sender.sendMessage(RUNTIME.isRunning()
                         ? "§a[ZstdNet] proxy started."
                         : "§c[ZstdNet] start failed; check the config and console log.");

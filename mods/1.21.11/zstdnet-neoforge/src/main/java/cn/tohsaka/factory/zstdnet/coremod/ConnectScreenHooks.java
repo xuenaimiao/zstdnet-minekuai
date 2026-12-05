@@ -55,7 +55,24 @@ public final class ConnectScreenHooks {
         return unused;
     }
 
+    /** 最近一次连接的真实服务器地址 / 条目（断开界面「改用离线身份进入」按钮据此重连）。 */
+    private static volatile ServerAddress lastTarget;
+    private static volatile ServerData lastServerData;
+
+    public static ServerAddress lastTarget() {
+        return lastTarget;
+    }
+
+    public static ServerData lastServerData() {
+        return lastServerData;
+    }
+
     public static ServerAddress interceptConnect(ServerAddress original, ServerData serverData) {
+        // 调用方（含 ClientProxyPublisher 的改投 / 回退路径）传进来的都是真实地址；本机地址（本地代理自身）不记。
+        if (original != null && !"127.0.0.1".equals(original.getHost()) && !"localhost".equals(original.getHost())) {
+            lastTarget = original;
+            lastServerData = serverData;
+        }
         ServerAddress redirect = pendingRedirect;
         if (redirect != null) {
             // ClientProxyPublisher 已起好本地代理、传入真实地址：在这里改投，外层包装仍看到真实地址。

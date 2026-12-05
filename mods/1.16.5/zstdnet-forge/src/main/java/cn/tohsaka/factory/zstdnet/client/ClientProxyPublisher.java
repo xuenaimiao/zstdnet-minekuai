@@ -683,6 +683,8 @@ public final class ClientProxyPublisher {
         serverData.serverIP = remoteAddr;
         String localAddr = "127.0.0.1:" + proxy.localPort();
         LOGGER.info("zstdnet: {} -> {} via local {}", safe(serverData.serverName), remoteAddr, localAddr);
+        // 钩子只会看到 127.0.0.1:本地端口，这里显式登记真实目标（断开界面「改用离线身份进入」据此重连）。
+        ConnectScreenHooks.rememberTarget(remote.connectHost(), remote.connectPort(), serverData);
         ConnectScreenHooks.setBypass(true);
         // 服务器列表条目保留真实远端 IP，但实际连接走本地代理：手动 setServerData（供 HUD/当前服判定），
         // 再用 (parent,mc,ip,port) 构造器连到本地代理地址。

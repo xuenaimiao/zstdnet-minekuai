@@ -22,6 +22,7 @@
 package cn.tohsaka.factory.zstdnet.server;
 
 import cn.tohsaka.factory.zstdnet.Branding;
+import cn.tohsaka.factory.zstdnet.auth.PremiumGuardAck;
 import cn.tohsaka.factory.zstdnet.core.cache.CacheMode;
 import cn.tohsaka.factory.zstdnet.core.cache.CacheTransformingOutputStream;
 import cn.tohsaka.factory.zstdnet.core.cache.CacheablePacketTable;
@@ -70,6 +71,9 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.net.ConnectException;
+import java.net.NoRouteToHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -95,8 +99,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -114,31 +120,7 @@ import java.util.stream.Collectors;
 final class ServerProxyRuntime {
     static final String ZSTD_ADDRESS_HINT = "当前服务器启用了 ZSTD 连接，请联系服务器管理员获取正确的连接地址。";
 
-    // 裸（未装 ZstdNet 的）客户端直连 ZSTD 入口端口时的拒绝原因。除了「找管理员」外，再给出麦块联机玩家可以自助
-    // 解决的两条路径（用整合包广场的现成客户端 / 自行下载 MOD），免得玩家卡在这一步只能开工单。
-    private static final String RAW_LOGIN_REJECT_MSG =
-        "当前服务器启用了 ZSTD 连接，请联系服务器管理员获取正确的连接方式。\n\n"
-        + "如果您使用的是麦块联机服务器，请使用整合包广场提供的客户端，我们已经配置好 mod 可以直接进入。\n"
-        + "如果您仍需要使用自己的客户端，您可以在控制台左侧「网络优化」处下载最新版本的 ZSTD MOD，"
-        + "放入您的 mods 文件夹即可。";
-
-    // 后端 MC 服务器不可达 / 崩溃 / 重启时给登录态 ZSTD 客户端的真实原因。代理在线但后端没了——客户端那边只能笼统判为
-    // 「无响应」，由我方（代理）补发明确原因。注意：客户端下行走 zstd 解压，故必须压缩后再写（见 sendCompressedLoginDisconnect）。
-    private static final String BACKEND_UNAVAILABLE_MSG =
-        "ZstdNet：后端 Minecraft 服务器暂时不可用。\n\n"
-        + "ZstdNet 代理在线，但后端游戏服务器没有响应——可能正在重启，或刚刚崩溃。\n"
-        + "请稍后重试。\n\n"
-        + "The backend Minecraft server is temporarily unavailable "
-        + "(it may be restarting or has just crashed). Please try again later.";
-
-    private static final String FLOOD_LOCKDOWN_MSG =
-        "服务器正在拦截连接高峰。请稍等片刻，再用同一个网络进一次。\n\n"
-        + "The server is limiting a connection flood. Wait a moment, then reconnect once from the same network.";
-
     private static final Logger LOGGER = LoggerFactory.getLogger(ServerProxyRuntime.class);
-    private static final byte[] PROXY_V2_SIGNATURE = new byte[]{
-        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a
-    };
     private static final int DEFAULT_MINECRAFT_PORT = 25565;
     private static final int DEFAULT_LISTEN_PORT = 35565;
     private static final int MIN_PORT = 1;
@@ -156,6 +138,14 @@ final class ServerProxyRuntime {
     private static final Duration DEFAULT_LOCKDOWN_LOGIN_INTERVAL = Duration.ofSeconds(2);
     private static final Duration DEFAULT_HANDSHAKE_TIMEOUT = Duration.ZERO;
     private static final String DEFAULT_TRUSTED_PROXY_IPS = "127.0.0.1,::1,0:0:0:0:0:0:0:1";
+    /** 主线程停滞多久后，开始把「卡死」如实告诉新连进来的玩家（freeze_notice_after，0 = 关闭）。 */
+    private static final Duration DEFAULT_FREEZE_NOTICE_AFTER = Duration.ofSeconds(10);
+    /** 上行结束后等待下行写完最后一帧（含踢出原因）的上限。 */
+    private static final long S2C_DRAIN_TIMEOUT_MS = 3000L;
+    /** 卡死看门狗：登录后从第几毫秒开始检查、每隔多久查一次、最晚查到第几毫秒（须早于客户端 15s 登录超时）。 */
+    private static final long FREEZE_WATCHDOG_FIRST_CHECK_MS = 2000L;
+    private static final long FREEZE_WATCHDOG_PERIOD_MS = 1000L;
+    private static final long FREEZE_WATCHDOG_LAST_CHECK_MS = 13000L;
     private static final int CLIENT_PEEK_BUFFER = 4096;
     /**
      * dictionary_auto：累计采到这么多个「样本块」后自动训练。
@@ -168,7 +158,6 @@ final class ServerProxyRuntime {
     /** dictionary_auto：后台轮询间隔（秒）。 */
     private static final long AUTO_TRAIN_POLL_SECONDS = 30L;
     private static final int MAX_HANDSHAKE_PACKET_SIZE = 2048;
-    private static final int MAX_PROXY_V2_PAYLOAD_SIZE = 216;
 
     private final Object lifecycleLock = new Object();
 
@@ -202,22 +191,66 @@ final class ServerProxyRuntime {
     private final ConcurrentHashMap<FloodGuard.DenyReason, AtomicInteger> floodDenyCounts = new ConcurrentHashMap<>();
     private final AtomicLong lastFloodLogMs = new AtomicLong();
     private final AtomicBoolean lockdownAnnounced = new AtomicBoolean();
+    /** 已提示过「名单外 PROXY 头被忽略」的对端 IP（每 IP 只打一次日志）。 */
+    private final Set<String> untrustedProxyHeaderWarned = ConcurrentHashMap.newKeySet();
+    /** startup_notice：是否提前监听并代为转告「启动中 / 关服中」。 */
+    private volatile boolean startupNotice = true;
+    /** freeze_notice_after（毫秒，0 = 关闭）。 */
+    private volatile long freezeNoticeAfterMs = DEFAULT_FREEZE_NOTICE_AFTER.toMillis();
+    /** 当前运行时是否是「提前监听」阶段启动的（服务器启动完成后由 start() 转正）。 */
+    private volatile boolean earlyEntry;
+    /** 关服中保留监听的兜底定时器（JVM 迟迟不退出时最终真正关闭）。 */
+    private volatile Thread shutdownReaper;
 
     /**
-     * 启动运行时。
+     * 启动运行时（专用服 / 插件端在服务器<b>启动完成后</b>调用；同时把服务器状态标记为「已启动」）。
+     * <p>若此前已由 {@link #prepareEarlyEntry()} 提前监听，则就地「转正」：沿用同一个监听 socket（无端口空窗），
+     * 换上最终配置（含 auto_takeover 选出的后端端口）并启动 UDP 转发。</p>
      */
     void start(int mcServerPort) {
-        start(mcServerPort, RuntimeMode.DEDICATED);
+        start(mcServerPort, RuntimeMode.DEDICATED, true);
+    }
+
+    /**
+     * 插件端在 onEnable（服务器仍在启动中）时调用：完整启动代理，但服务器状态保持「启动中」——
+     * 此期间进来的玩家会被告知「服务器正在启动」，直到 {@link #markServerReady()}。
+     */
+    void startDuringBoot(int mcServerPort) {
+        ServerHealth.markStarting();
+        start(mcServerPort, RuntimeMode.DEDICATED, false);
+    }
+
+    /**
+     * 插件端：服务器启动完成（ServerLoadEvent）。顺带按最新的语音插件配置重算 UDP 转发——插件改为 STARTUP 加载后，
+     * 我方 onEnable 时语音插件（POSTWORLD 加载）可能还没写出它的配置。
+     */
+    void markServerReady() {
+        synchronized (lifecycleLock) {
+            if (running && cfg != null) {
+                stopUdpForwarders();
+                startUdpForwarders(cfg);
+            }
+        }
+        ServerHealth.markRunning();
     }
 
     void startLan(int lanPort) {
-        start(lanPort, RuntimeMode.LAN);
+        start(lanPort, RuntimeMode.LAN, false);
     }
 
-    private void start(int mcServerPort, RuntimeMode mode) {
+    private void start(int mcServerPort, RuntimeMode mode, boolean serverReady) {
         synchronized (lifecycleLock) {
             if (running) {
-                return;
+                if (earlyEntry && mode == RuntimeMode.DEDICATED) {
+                    promoteEarlyEntry(mcServerPort);
+                }
+                if (running) {
+                    if (serverReady && mode == RuntimeMode.DEDICATED) {
+                        ServerHealth.markRunning();
+                    }
+                    return;
+                }
+                // promoteEarlyEntry 判定提前监听的端点与最终配置不符并已 stop()：落到下面按最终配置正常启动。
             }
 
             Path configPath = ServerProxyConfigFile.path();
@@ -255,31 +288,7 @@ final class ServerProxyRuntime {
             listener = bindResult.listener();
             loaded = bindResult.config();
 
-            this.cfg = loaded;
-            this.stats = new TrafficStats();
-            this.guard = new FloodGuard(FloodGuard.Settings.of(
-                loaded.maxConnPerIp,
-                loaded.maxReqPerWindow,
-                loaded.window,
-                loaded.banDuration,
-                loaded.maxGlobalConn,
-                loaded.maxGlobalReqPerWindow,
-                loaded.maxLoginPerWindow,
-                loaded.lockdownDuration
-            ).withLockdownLoginInterval(loaded.lockdownLoginInterval)
-                .withBypassIps(loaded.floodBypassIps)
-                .withFlashSession(loaded.flashSession)
-                .withBanPermanentAfter(loaded.banPermanentAfter));
-            this.workers = Executors.newCachedThreadPool(new NamedFactory("zstdsrv-worker"));
-            this.lockdownAnnounced.set(false);
-            this.floodDenyCounts.clear();
-            this.statsTicker = Executors.newSingleThreadScheduledExecutor(new NamedFactory("zstdsrv-stats"));
-            this.globalLimiter = TokenBucketLimiter.create(loaded.maxRateGlobalBps, loaded.burstBytes);
-            this.runtimeMode = mode;
-            this.latestHudSnapshot = new HudSnapshot(mode, loaded.listen.host, loaded.listen.port, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0.0D, 0);
-            this.running = true;
-
-            startStatsPrinter();
+            initRuntimeState(loaded, mode);
             acceptThread = new Thread(this::acceptLoop, "zstdsrv-accept");
             acceptThread.setDaemon(true);
             acceptThread.start();
@@ -307,6 +316,215 @@ final class ServerProxyRuntime {
                 LOGGER.info("[zstdnet-server] auto takeover active: public_entry={} backend={}", loaded.listen, loaded.target);
             }
             LOGGER.info("[zstdnet-server] raw vanilla login passthrough: disabled");
+            LOGGER.info("[zstdnet-server] entry PROXY protocol: proxy_protocol={} trusted_proxy_ips={}",
+                loaded.proxyProtocol.configValue(), loaded.trustedProxyIps);
+            if (serverReady && mode == RuntimeMode.DEDICATED) {
+                ServerHealth.markRunning();
+            }
+        }
+    }
+
+    /** 绑定成功后初始化运行时共享状态（正常启动与提前监听共用；调用方持有 lifecycleLock）。 */
+    private void initRuntimeState(ProxyConfig loaded, RuntimeMode mode) {
+        this.cfg = loaded;
+        this.stats = new TrafficStats();
+        this.guard = new FloodGuard(FloodGuard.Settings.of(
+            loaded.maxConnPerIp,
+            loaded.maxReqPerWindow,
+            loaded.window,
+            loaded.banDuration,
+            loaded.maxGlobalConn,
+            loaded.maxGlobalReqPerWindow,
+            loaded.maxLoginPerWindow,
+            loaded.lockdownDuration
+        ).withLockdownLoginInterval(loaded.lockdownLoginInterval)
+            .withBypassIps(loaded.floodBypassIps)
+            .withFlashSession(loaded.flashSession)
+            .withBanPermanentAfter(loaded.banPermanentAfter));
+        this.workers = Executors.newCachedThreadPool(new NamedFactory("zstdsrv-worker"));
+        this.lockdownAnnounced.set(false);
+        this.floodDenyCounts.clear();
+        this.untrustedProxyHeaderWarned.clear();
+        this.statsTicker = Executors.newSingleThreadScheduledExecutor(new NamedFactory("zstdsrv-stats"));
+        this.globalLimiter = TokenBucketLimiter.create(loaded.maxRateGlobalBps, loaded.burstBytes);
+        this.runtimeMode = mode;
+        this.latestHudSnapshot = new HudSnapshot(mode, loaded.listen.host, loaded.listen.port, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0.0D, 0);
+        this.running = true;
+        startStatsPrinter();
+    }
+
+    /**
+     * mod 版专用服：在 mod 初始化时（远早于世界加载）就把公网入口端口监听起来，服务器启动完成前进来的玩家
+     * 会看到「服务器正在启动（已用 x，上次约 y）」，服务器列表里也显示「启动中」——而不是被中转节点立即断开、
+     * 最后误报成「没装 ZstdNet」。
+     *
+     * <p>只在「配置文件已存在、enabled=true、startup_notice=true」时生效（首次启动不提前监听）。auto_takeover 下监听
+     * server.properties 的 server-port（它就是公网入口，MC 自己会被挪到别的端口，二者不冲突）；否则监听配置里的 listen。
+     * 绑定失败只记日志，不影响服务器启动。</p>
+     */
+    void prepareEarlyEntry() {
+        if (Platforms.get().isClient()) {
+            return;
+        }
+        ServerHealth.markStarting();
+        synchronized (lifecycleLock) {
+            if (running) {
+                return;
+            }
+            Path configPath = ServerProxyConfigFile.path();
+            if (!Files.isRegularFile(configPath)) {
+                return;
+            }
+            ProxyConfig loaded;
+            try {
+                loaded = loadOrCreateConfig(configPath, DEFAULT_MINECRAFT_PORT, RuntimeMode.DEDICATED);
+            } catch (RuntimeException e) {
+                LOGGER.warn("[zstdnet-server] startup listener skipped: could not read {}: {}", configPath, e.toString());
+                return;
+            }
+            if (loaded == null || !loaded.enabled || !startupNotice) {
+                return;
+            }
+            HostPort listen = loaded.listen;
+            if (loaded.autoTakeover) {
+                int publicPort = readServerPropertiesPort();
+                if (publicPort <= 0) {
+                    return;
+                }
+                listen = new HostPort(loaded.listen.host, publicPort);
+            }
+            loaded = loaded.withEndpoints(listen, loaded.target);
+            BindResult bindResult;
+            try {
+                bindResult = bindListenerOnPort(loaded, listen.port);
+            } catch (IOException e) {
+                LOGGER.warn("[zstdnet-server] startup listener could not bind {} ({}); players connecting during startup will not get a 'server is starting' notice.",
+                    listen, e.toString());
+                return;
+            }
+            listener = bindResult.listener();
+            initRuntimeState(bindResult.config(), RuntimeMode.DEDICATED);
+            earlyEntry = true;
+            earlyOwner = this;
+            acceptThread = new Thread(this::acceptLoop, "zstdsrv-accept");
+            acceptThread.setDaemon(true);
+            acceptThread.start();
+            LOGGER.info("[zstdnet-server] startup listener ready on {}: players connecting before the server finishes starting are told to wait (startup_notice=true).",
+                listen);
+        }
+    }
+
+    /** 提前监听「转正」：换上最终配置；端点不一致时 stop()，交给调用方按最终配置重新启动。 */
+    private void promoteEarlyEntry(int mcServerPort) {
+        earlyEntry = false;
+        if (earlyOwner == this) {
+            earlyOwner = null;
+        }
+        ProxyConfig current = this.cfg;
+        ProxyConfig loaded = loadOrCreateConfig(ServerProxyConfigFile.path(), mcServerPort, RuntimeMode.DEDICATED);
+        if (loaded != null && loaded.enabled && loaded.autoTakeover) {
+            AutoPortPlan plan = DedicatedAutoPortState.activePlan();
+            loaded = plan == null ? null : loaded.withEndpoints(
+                new HostPort(plan.listenHost(), plan.listenPort()),
+                new HostPort(plan.targetHost(), plan.targetPort())
+            );
+        }
+        if (loaded == null || !loaded.enabled || current == null || !sameListenEndpoint(loaded.listen, current.listen)) {
+            LOGGER.info("[zstdnet-server] startup listener {} does not match the final config; rebinding.",
+                current == null ? "?" : current.listen);
+            stop();
+            return;
+        }
+        this.cfg = loaded.withEndpoints(current.listen, loaded.target);
+        startUdpForwarders(this.cfg);
+        LOGGER.info("[zstdnet-server] server started: entry {} now forwards to backend {} (mode=dedicated).", this.cfg.listen, this.cfg.target);
+        if (this.cfg.autoTakeover) {
+            LOGGER.info("[zstdnet-server] auto takeover active: public_entry={} backend={}", this.cfg.listen, this.cfg.target);
+        }
+        LOGGER.info("[zstdnet-server] entry PROXY protocol: proxy_protocol={} trusted_proxy_ips={}",
+            this.cfg.proxyProtocol.configValue(), this.cfg.trustedProxyIps);
+    }
+
+    private static boolean sameListenEndpoint(HostPort a, HostPort b) {
+        return a != null && b != null && a.port == b.port && wildcardNormalized(a.host).equals(wildcardNormalized(b.host));
+    }
+
+    private static String wildcardNormalized(String host) {
+        String h = host == null ? "" : host.trim().toLowerCase(Locale.ROOT);
+        if (h.isEmpty() || "*".equals(h) || "::".equals(h) || "0.0.0.0".equals(h) || "[::]".equals(h)) {
+            return "0.0.0.0";
+        }
+        return h;
+    }
+
+    /** 读 server.properties 的 server-port（auto_takeover 下它就是公网入口）；读不到按原版默认 25565。 */
+    private static int readServerPropertiesPort() {
+        Path path = java.nio.file.Paths.get("server.properties");
+        if (!Files.isRegularFile(path)) {
+            return DEFAULT_MINECRAFT_PORT;
+        }
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(path)) {
+            props.load(in);
+        } catch (IOException e) {
+            return -1;
+        }
+        int port;
+        try {
+            port = Integer.parseInt(props.getProperty("server-port", String.valueOf(DEFAULT_MINECRAFT_PORT)).trim());
+        } catch (NumberFormatException e) {
+            port = DEFAULT_MINECRAFT_PORT;
+        }
+        return port >= MIN_PORT && port <= MAX_PORT ? port : DEFAULT_MINECRAFT_PORT;
+    }
+
+    /** 当前持有「提前监听」的运行时（DedicatedServerAutoPort 在放弃接管时要能释放它，避免与 MC 抢端口）。 */
+    private static volatile ServerProxyRuntime earlyOwner;
+
+    /**
+     * auto_takeover 最终没有生效（配置被改 / 选不到后端端口 / 改写失败）时，MC 会自己去绑 {@code port}；
+     * 若提前监听恰好占着它，必须先让出来，否则 MC 绑定失败、服务器直接起不来。
+     */
+    static void releaseEarlyEntryIfBoundTo(int port) {
+        ServerProxyRuntime owner = earlyOwner;
+        if (owner == null) {
+            return;
+        }
+        synchronized (owner.lifecycleLock) {
+            ProxyConfig current = owner.cfg;
+            if (owner.earlyEntry && current != null && current.listen.port == port) {
+                LOGGER.warn("[zstdnet-server] auto takeover is not active; releasing startup listener on port {} so the Minecraft server can bind it.", port);
+                owner.stop();
+            }
+        }
+    }
+
+    /**
+     * 服务器开始关服（ServerStopping）：专用服保留监听直到 JVM 退出，期间进来的玩家看到「服务器正在关闭或重启」；
+     * LAN / 关闭了 startup_notice 时与 {@link #stop()} 相同。兜底：2 分钟后 JVM 仍未退出则真正关闭。
+     */
+    void beginShutdown() {
+        synchronized (lifecycleLock) {
+            if (!running || runtimeMode != RuntimeMode.DEDICATED || !startupNotice) {
+                stop();
+                return;
+            }
+            ServerHealth.markStopping();
+            stopAutoDictWatcher();
+            stopUdpForwarders();
+            LOGGER.info("[zstdnet-server] server stopping: keeping {} open to tell connecting players the server is restarting (closes when the JVM exits).",
+                cfg == null ? "?" : cfg.listen);
+            Thread reaper = new Thread(() -> {
+                try {
+                    Thread.sleep(120_000L);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                stop();
+            }, "zstdsrv-shutdown-reaper");
+            reaper.setDaemon(true);
+            reaper.start();
+            shutdownReaper = reaper;
         }
     }
 
@@ -390,6 +608,15 @@ final class ServerProxyRuntime {
                 return;
             }
             running = false;
+            earlyEntry = false;
+            if (earlyOwner == this) {
+                earlyOwner = null;
+            }
+            Thread reaper = shutdownReaper;
+            shutdownReaper = null;
+            if (reaper != null && reaper != Thread.currentThread()) {
+                reaper.interrupt();
+            }
             stopAutoDictWatcher();
             stopUdpForwarders();
             closeQuietly(listener);
@@ -547,8 +774,7 @@ final class ServerProxyRuntime {
 
         try (Socket clientSocket = client) {
             PushbackInputStream pushIn = new PushbackInputStream(clientSocket.getInputStream(), CLIENT_PEEK_BUFFER);
-            ProxyInfo proxyInfo = parseProxyProtocolV2(pushIn);
-            String forwardedSourceIp = resolveForwardedSourceIp(remoteIp, proxyInfo);
+            String forwardedSourceIp = resolveForwardedSourceIp(cfg, remoteIp, ProxyProtocol.read(pushIn));
             if (forwardedSourceIp == null) {
                 return;
             }
@@ -556,29 +782,73 @@ final class ServerProxyRuntime {
             DetectedClientMode clientMode = detectClientMode(pushIn);
             if (clientMode.mode == ClientMode.RAW_LOGIN) {
                 LOGGER.warn("[server] rejected raw login attempt from {} on zstd-only entry", guardIp);
-                sendLoginDisconnect(clientSocket, RAW_LOGIN_REJECT_MSG);
+                sendLoginDisconnectJson(clientSocket, EntryNotices.rawClient());
                 return;
+            }
+            // 服务器生命周期提示（启动中 / 关服中）：代理提前监听或关服期仍在监听时，由代理直接代为转告真实状态，不拨后端。
+            final StateNotice stateNotice = currentStateNotice();
+            if (clientMode.mode == ClientMode.RAW_STATUS) {
+                // 服务器列表 ping：启动中 / 关服中 / 主线程卡死时，合成一份带原因的 MOTD（版本处显示红字状态）。
+                String statusJson = stateNotice != null ? stateNotice.statusJson : frozenStatusIfStalled();
+                if (statusJson != null) {
+                    answerRawStatus(clientSocket, pushIn, statusJson);
+                    return;
+                }
             }
             if (clientMode.mode != ClientMode.RAW_STATUS) {
                 FloodGuard.DenyReason loginDeny = guard.beginLogin(guardIp);
                 if (loginDeny != FloodGuard.DenyReason.NONE) {
                     noteDenied(loginDeny);
-                    sendCompressedLoginDisconnect(clientSocket, cfg, false, FLOOD_LOCKDOWN_MSG);
+                    sendCompressedLoginDisconnect(clientSocket, cfg, false, EntryNotices.floodLockdown());
                     return;
                 }
                 loginGranted = true;
             }
             clearReadTimeout(clientSocket);
 
+            // 字典隐式协商：仅当服务端加载了字典时才探测客户端首帧的 dict id。
+            // 默认（无字典）下此分支完全不触发，连接建立路径与历史逐字节一致。
+            // 放在拨后端之前：这样「后端不可用 / 启动中」等代为转告的断开包也能用客户端认得的字典压缩。
+            byte[] decompressDict = null;     // client -> backend 解压所用字典
+            boolean compressWithDict = false; // backend -> client 是否回显字典压缩
+            if (clientMode.mode == ClientMode.ZSTD && cfg.compression.hasDictionary()) {
+                long clientDictId = ZstdStreams.peekFrameDictId(pushIn);
+                if (clientDictId != 0L) {
+                    if (clientDictId == cfg.compression.dictionaryId()) {
+                        // 客户端用我方字典亮明能力 -> 上行用它解压，下行回显同一字典压缩。
+                        decompressDict = cfg.compression.dictionary();
+                        compressWithDict = true;
+                    } else {
+                        // 客户端用的是另一本字典：我方无法解码其上行，也无法压出它能读的下行，只能关闭。
+                        LOGGER.warn(
+                            "[server] client {} advertised dictionary id {} not matching server dictionary id {}; closing connection",
+                            guardIp,
+                            clientDictId,
+                            cfg.compression.dictionaryId()
+                        );
+                        return;
+                    }
+                }
+            }
+
+            if (clientMode.mode == ClientMode.ZSTD && stateNotice != null) {
+                respondZstdStateNotice(clientSocket, pushIn, cfg, decompressDict, compressWithDict, stateNotice, guardIp);
+                return;
+            }
+
             try (Socket upstream = new Socket()) {
                 try {
                     upstream.connect(cfg.target.toAddress(), 5000);
                 } catch (IOException dialErr) {
-                    LOGGER.warn("[server] Remote {} Connect Error: {}", clientSocket.getRemoteSocketAddress(), dialErr.getMessage());
-                    // 代理在线但后端 MC 拨号失败（崩溃 / 关停 / 重启中）：给登录态 ZSTD 客户端补发真实原因，
-                    // 避免客户端只能笼统判为「无响应」。此时字典尚未协商，用无字典帧压缩。状态 ping（RAW_STATUS）不懂登录断开包，不发。
+                    LOGGER.warn("[server] backend {} unreachable for {}: {}", cfg.target, guardIp, dialErr.toString());
+                    // 代理在线但后端 MC 拨号失败（崩溃 / 关停 / 重启中）：由我方代为转告真实原因，
+                    // 避免客户端只能笼统判为「无响应」。服务器列表 ping 则合成一份「游戏服务器没有在运行」的 MOTD。
                     if (clientMode.mode == ClientMode.ZSTD) {
-                        sendCompressedLoginDisconnect(clientSocket, cfg, false, BACKEND_UNAVAILABLE_MSG);
+                        sendCompressedLoginDisconnect(clientSocket, cfg, compressWithDict, EntryNotices.backendDown(describeDialError(cfg, dialErr)));
+                    } else if (clientMode.mode == ClientMode.RAW_STATUS) {
+                        answerRawStatus(clientSocket, pushIn, EntryNotices.statusJson(
+                            "离线 Offline", "游戏服务器没有在运行（可能已崩溃或正在重启）",
+                            "Game server is not running · ZstdNet", 0));
                     }
                     return;
                 }
@@ -593,30 +863,6 @@ final class ServerProxyRuntime {
                 if (clientMode.mode == ClientMode.RAW_STATUS) {
                     forwardRawPassthrough(clientSocket, pushIn, upstream, clientMode.initialWireData, stats);
                     return;
-                }
-
-                // 字典隐式协商：仅当服务端加载了字典时才探测客户端首帧的 dict id。
-                // 默认（无字典）下此分支完全不触发，连接建立路径与历史逐字节一致。
-                byte[] decompressDict = null;     // client -> backend 解压所用字典
-                boolean compressWithDict = false; // backend -> client 是否回显字典压缩
-                if (cfg.compression.hasDictionary()) {
-                    long clientDictId = ZstdStreams.peekFrameDictId(pushIn);
-                    if (clientDictId != 0L) {
-                        if (clientDictId == cfg.compression.dictionaryId()) {
-                            // 客户端用我方字典亮明能力 -> 上行用它解压，下行回显同一字典压缩。
-                            decompressDict = cfg.compression.dictionary();
-                            compressWithDict = true;
-                        } else {
-                            // 客户端用的是另一本字典：我方无法解码其上行，也无法压出它能读的下行，只能关闭。
-                            LOGGER.warn(
-                                "[server] client {} advertised dictionary id {} not matching server dictionary id {}; closing connection",
-                                guardIp,
-                                clientDictId,
-                                cfg.compression.dictionaryId()
-                            );
-                            return;
-                        }
-                    }
                 }
 
                 final String backendSourceIp = forwardedSourceIp;
@@ -646,6 +892,7 @@ final class ServerProxyRuntime {
                     // 跨会话 manifest（v2，c2s）：客户端 advertise ccache>=2 时，会在握手后插入一个 ZNCM 帧列出它磁盘已持有的区块。
                     // 必须读掉它（不转发后端）以对齐流；自纠错：若该帧不以 ZNCM 起头（版本错配 / 客户端没发），则它其实是
                     // 真正的 c2s 包（如 login-start），原样转发后端，连接照常。
+                    byte[] loginStartFrame = null;
                     if (clientChunkCacheVersion >= ChunkCacheFormat.VERSION_MANIFEST) {
                         byte[] manifestFrame = PacketIo.readPacket(upstreamDecompressor, ChunkCacheFormat.MAX_MANIFEST_BYTES);
                         List<Hash128> parsed = ChunkManifest.parse(manifestFrame);
@@ -653,9 +900,26 @@ final class ServerProxyRuntime {
                             if (manifestFrame.length > 0) {
                                 PacketIo.writePacket(upstreamOut, manifestFrame);
                                 stats.addRawUp(VarIntCodec.encode(manifestFrame.length).length + manifestFrame.length);
+                                loginStartFrame = manifestFrame;
                             }
                         } else if (cfg.chunkCache.engagesCache() && !parsed.isEmpty()) {
                             clientWarmSet = new HashSet<>(parsed);
+                        }
+                    }
+                    // 正版身份保护的自助解除：只在客户端明确带了确认标记时才多读一帧 login-start 取玩家名（原样转发后端），
+                    // 登记一次性许可，交给登录挂钩里的保护判定使用。没有标记的连接完全不受影响。
+                    if (rewrite.guardAck()) {
+                        if (loginStartFrame == null) {
+                            loginStartFrame = PacketIo.readPacket(upstreamDecompressor, 64 * 1024);
+                            if (loginStartFrame.length > 0) {
+                                PacketIo.writePacket(upstreamOut, loginStartFrame);
+                                stats.addRawUp(VarIntCodec.encode(loginStartFrame.length).length + loginStartFrame.length);
+                            }
+                        }
+                        String ackName = loginStartName(loginStartFrame);
+                        if (ackName != null) {
+                            PremiumGuardAck.grant(ackName);
+                            LOGGER.info("[zstdnet-server] {} ({}) asked to continue with an offline identity (premium guard self-service).", ackName, guardIp);
                         }
                     }
                 } catch (Exception handshakeErr) {
@@ -665,13 +929,14 @@ final class ServerProxyRuntime {
                         } catch (Exception ignored) {
                         }
                     }
+                    // 这里读的是「客户端」发来的压缩握手（不是后端）：失败只有两种可能——客户端自己断了（EOF / 复位，
+                    // 无需也无法再告知），或者它发来的压缩数据我方解不开（客户端 ZstdNet 版本差距过大 / 数据被线路截断）。
+                    // 以前这里一律回「后端不可用」，会把客户端侧的兼容问题误报成服务器崩溃；现在只在确为解码失败时说明原因。
                     if (isRealPipeErr(handshakeErr)) {
                         LOGGER.warn("[server] handshake read error source={}: {}", guardIp, handshakeErr.toString());
+                        // s2c 泵尚未启动，可安全直写客户端；客户端已掉线时写失败会被静默吞掉。
+                        sendCompressedLoginDisconnect(clientSocket, cfg, downstreamDict, EntryNotices.incompatible(handshakeErr.toString()));
                     }
-                    // 握手期间就断了（多半是后端崩溃 / 重启，发完握手前就掉线）：给登录态客户端补发压缩的真实原因。
-                    // 到这里 clientMode 必为 ZSTD（RAW_STATUS/RAW_LOGIN 已在前面分流），字典也已协商，按 downstreamDict 压缩。
-                    // 若实为客户端自身发了垃圾/已掉线，写失败会被静默吞掉，无副作用。s2c 泵尚未启动，可安全直写客户端。
-                    sendCompressedLoginDisconnect(clientSocket, cfg, downstreamDict, BACKEND_UNAVAILABLE_MSG);
                     return;
                 }
 
@@ -724,12 +989,15 @@ final class ServerProxyRuntime {
 
                 playStartedMs = System.currentTimeMillis();
                 final InputStream c2sDecompressor = upstreamDecompressor;
+                // 「首个后端字节」闸门：后端一个字节都还没回之前，下行压缩流一个字节都不写；主线程卡死看门狗可以抢先占用闸门，
+                // 改由我方发一条「服务器主线程已 N 秒没有响应」的断开包（见 armFreezeWatchdog）。二者互斥，绝不交错写同一条流。
+                final FirstByteGate firstByteGate = new FirstByteGate();
                 // 上行放在当前线程里跑，只为下行再借一条线程。两条方向都丢进同一个池会让每条连接占 3 个线程，连接一多就会 pthread EAGAIN。
                 Future<Exception> s2c;
                 try {
                     s2c = workers.submit(() -> {
                         try {
-                            forwardCompress(clientSocket.getOutputStream(), upstream, cfg.level, cfg.flushInterval, stats, perConnLimiter, globalLimiter, cfg.compression, downstreamDict, doTransformDownstream, transformVersion, transformTable, chunkMeasure, chunkCacheActive, cacheableTable, chunkWarm, chunkCacheVersion, chunkCacheBypassWindow, chunkCachePatch, chunkProtocolVersion);
+                            forwardCompress(clientSocket.getOutputStream(), upstream, cfg.level, cfg.flushInterval, stats, perConnLimiter, globalLimiter, cfg.compression, downstreamDict, doTransformDownstream, transformVersion, transformTable, chunkMeasure, chunkCacheActive, cacheableTable, chunkWarm, chunkCacheVersion, chunkCacheBypassWindow, chunkCachePatch, chunkProtocolVersion, firstByteGate);
                             return null;
                         } catch (Exception ex) {
                             return ex;
@@ -743,6 +1011,7 @@ final class ServerProxyRuntime {
                     LOGGER.warn("[zstdnet-server] no worker for {} ({})", guardIp, noThread.toString());
                     return;
                 }
+                armFreezeWatchdog(clientSocket, upstream, cfg, downstreamDict, firstByteGate, guardIp);
 
                 Exception err1 = null;
                 try {
@@ -753,9 +1022,19 @@ final class ServerProxyRuntime {
                     closeWrite(upstream);
                 }
 
+                // 先等下行把最后一帧写完再拆连接：后端踢人时是「发 Disconnect 包 → 关连接」，若上行先结束就立刻关客户端 socket，
+                // 下行可能还没把含踢出原因的最后一帧 flush 出去，玩家就只能看到「连接中断」而不是服务器给的真实原因。
+                Exception err2 = null;
+                try {
+                    err2 = s2c.get(S2C_DRAIN_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException stillStreaming) {
+                    // 后端仍在推流（客户端已走）：下面强制拆连接即可。
+                }
                 closeSocket(clientSocket);
                 closeSocket(upstream);
-                Exception err2 = s2c.get();
+                if (!s2c.isDone() || err2 == null) {
+                    err2 = s2c.get();
+                }
                 if (isRealPipeErr(err1)) {
                     LOGGER.warn("pipe error source={} dir=client->mc: {}", guardIp, err1.toString());
                 }
@@ -781,31 +1060,25 @@ final class ServerProxyRuntime {
         }
     }
 
-    private String resolveForwardedSourceIp(String remoteIp, ProxyInfo proxyInfo) {
-        if (!cfg.trustProxyProtocol) {
-            return remoteIp;
-        }
-
-        if (!isTrustedProxyPeer(remoteIp)) {
-            LOGGER.warn(
-                "[server] rejected PROXY protocol connection from untrusted peer {}. trusted_proxy_ips={}",
-                remoteIp,
-                String.join(",", cfg.trustedProxyIps)
-            );
+    /**
+     * 按 proxy_protocol 模式决定真实来源 IP；返回 null 表示拒绝该连接（仅 required 模式）。
+     * optional 模式下名单外的头只剥不采信，并按对端 IP 节流打一次日志（避免被刷屏）。
+     */
+    private String resolveForwardedSourceIp(ProxyConfig cfg, String remoteIp, ProxyProtocol.Header header) {
+        ProxyProtocol.Decision decision = ProxyProtocol.decide(cfg.proxyProtocol, cfg.trustedProxyIps, remoteIp, header);
+        if (decision.sourceIp() == null) {
+            LOGGER.warn("[server] rejected connection: {}", decision.rejectReason());
             return null;
         }
-
-        if (!proxyInfo.valid || proxyInfo.sourceIp == null || proxyInfo.sourceIp.trim().isEmpty()) {
-            LOGGER.warn("[server] rejected trusted PROXY protocol peer {} without a valid PROXY v2 header", remoteIp);
-            return null;
+        if (decision.ignoredUntrustedHeader()) {
+            if (untrustedProxyHeaderWarned.add(remoteIp == null ? "" : remoteIp)) {
+                LOGGER.warn("[server] ignored PROXY v{} header from {} (not in trusted_proxy_ips={}); treating it as a direct connection. Add the relay's IP/CIDR to trusted_proxy_ips to restore real IPs.",
+                    header.version(), remoteIp, cfg.trustedProxyIps);
+            }
+        } else if (header != null && header.present() && !decision.sourceIp().equals(remoteIp)) {
+            LOGGER.debug("[server] PROXY v{} source {} via {}", header.version(), decision.sourceIp(), remoteIp);
         }
-
-        LOGGER.debug("[server] trusted PROXY protocol source {} via {}", proxyInfo.sourceIp, remoteIp);
-        return proxyInfo.sourceIp;
-    }
-
-    private boolean isTrustedProxyPeer(String remoteIp) {
-        return remoteIp != null && cfg.trustedProxyIps.contains(remoteIp.trim());
+        return decision.sourceIp();
     }
 
     /**
@@ -910,13 +1183,22 @@ final class ServerProxyRuntime {
         private final int transformVersion;
         private final int protocolVersion;
         private final int chunkCacheVersion;
+        /** 客户端在断开界面点了「改用离线身份进入」（正版身份保护的自助解除，见 PremiumGuardAck）。 */
+        private final boolean guardAck;
 
         private HandshakeRewrite(byte[] packet, int transformVersion, int protocolVersion, int chunkCacheVersion) {
+            this(packet, transformVersion, protocolVersion, chunkCacheVersion, false);
+        }
+
+        private HandshakeRewrite(byte[] packet, int transformVersion, int protocolVersion, int chunkCacheVersion, boolean guardAck) {
             this.packet = packet;
             this.transformVersion = transformVersion;
             this.protocolVersion = protocolVersion;
             this.chunkCacheVersion = chunkCacheVersion;
+            this.guardAck = guardAck;
         }
+
+        public boolean guardAck() { return this.guardAck; }
 
         public byte[] packet() { return this.packet; }
         public int transformVersion() { return this.transformVersion; }
@@ -991,7 +1273,8 @@ final class ServerProxyRuntime {
         String originalHost = new String(handshakePayload, hostStart, hostLength.value(), StandardCharsets.UTF_8);
         int transformVersion = TransformHandshake.parseVersion(originalHost);
         int chunkCacheVersion = ChunkCacheHandshake.parseVersion(originalHost);
-        String cleanedHost = ChunkCacheHandshake.strip(TransformHandshake.strip(originalHost));
+        boolean guardAck = PremiumGuardAck.hasMarker(originalHost);
+        String cleanedHost = PremiumGuardAck.strip(ChunkCacheHandshake.strip(TransformHandshake.strip(originalHost)));
         String forwardedHost = (sourceIp != null && !sourceIp.trim().isEmpty())
             ? appendForwardedIpMarker(cleanedHost, sourceIp)
             : cleanedHost;
@@ -1003,7 +1286,7 @@ final class ServerProxyRuntime {
             byte[] cleanedBytes = cleanedHost.getBytes(StandardCharsets.UTF_8);
             if (cleanedBytes.length > 255) {
                 LOGGER.warn("[zstdnet-server] skipped forwarded handshake host rewrite for {} because host is too long even after stripping markers: {} bytes", sourceIp, cleanedBytes.length);
-                return new HandshakeRewrite(handshakePayload, transformVersion, protocol.value(), chunkCacheVersion);
+                return new HandshakeRewrite(handshakePayload, transformVersion, protocol.value(), chunkCacheVersion, guardAck);
             }
             LOGGER.warn("[zstdnet-server] forwarded handshake host too long ({} bytes) for {}; dropping real-ip marker but keeping zstdnet markers stripped", hostBytes.length, sourceIp);
             hostBytes = cleanedBytes;
@@ -1019,7 +1302,23 @@ final class ServerProxyRuntime {
             hostBytes,
             ByteArrayOps.slice(handshakePayload, hostEnd, handshakePayload.length)
         );
-        return new HandshakeRewrite(rebuilt, transformVersion, protocol.value(), chunkCacheVersion);
+        return new HandshakeRewrite(rebuilt, transformVersion, protocol.value(), chunkCacheVersion, guardAck);
+    }
+
+    /** login-start 包体（id 0 + 玩家名字符串，其后字段因版本而异）里的玩家名；解析失败返回 null。 */
+    static String loginStartName(byte[] payload) {
+        if (payload == null || payload.length < 2) {
+            return null;
+        }
+        VarIntRead id = VarIntCodec.read(payload, 0, payload.length);
+        if (id == null || id.value() != 0) {
+            return null;
+        }
+        VarIntRead len = VarIntCodec.read(payload, id.next(), payload.length);
+        if (len == null || len.value() <= 0 || len.value() > 64 || len.next() + len.value() > payload.length) {
+            return null;
+        }
+        return new String(payload, len.next(), len.value(), StandardCharsets.UTF_8);
     }
 
     private static String appendForwardedIpMarker(String originalHost, String sourceIp) {
@@ -1096,7 +1395,8 @@ final class ServerProxyRuntime {
         int chunkCacheVersion,
         int chunkCacheBypassWindow,
         boolean chunkCachePatch,
-        int chunkProtocolVersion
+        int chunkProtocolVersion,
+        FirstByteGate firstByteGate
     ) throws IOException {
         OutputStream limitedDst = new RateLimitedOutputStream(dst, perConnLimiter, globalLimiter);
         DictionarySampler sampler = this.dictionarySampler;
@@ -1160,6 +1460,10 @@ final class ServerProxyRuntime {
                     if (n == 0) {
                         continue;
                     }
+                    if (firstByteGate != null && !firstByteGate.claimForStream()) {
+                        // 卡死看门狗已抢先给客户端发了断开包：这条下行不再写任何字节（连接随后被拆）。
+                        return;
+                    }
 
                     stats.addRawDown(n);
                     if (sampleCollector != null) {
@@ -1188,77 +1492,6 @@ final class ServerProxyRuntime {
 
             sink.flush();
         }
-    }
-
-    /**
-     * 解析 PROXY protocol v2（仅处理 TCP over IPv4/IPv6）。
-     */
-    private ProxyInfo parseProxyProtocolV2(PushbackInputStream in) throws IOException {
-        byte[] first = new byte[PROXY_V2_SIGNATURE.length];
-        int n = readSome(in, first);
-        if (n < 0) {
-            return ProxyInfo.invalid();
-        }
-        if (n < PROXY_V2_SIGNATURE.length) {
-            in.unread(first, 0, n);
-            return ProxyInfo.invalid();
-        }
-        if (!Arrays.equals(first, PROXY_V2_SIGNATURE)) {
-            in.unread(first);
-            return ProxyInfo.invalid();
-        }
-
-        byte[] fixed = PacketIo.readFully(in, 4);
-        int verCmd = fixed[0] & 0xFF;
-        int famProto = fixed[1] & 0xFF;
-        int payloadLen = ((fixed[2] & 0xFF) << 8) | (fixed[3] & 0xFF);
-        if (payloadLen > MAX_PROXY_V2_PAYLOAD_SIZE) {
-            throw new IOException("PROXY protocol v2 payload too large: " + payloadLen);
-        }
-        byte[] payload = PacketIo.readFully(in, payloadLen);
-
-        int version = (verCmd & 0xF0) >> 4;
-        int command = verCmd & 0x0F;
-        int family = (famProto & 0xF0) >> 4;
-        int protocol = famProto & 0x0F;
-
-        if (version != 0x2 || command != 0x1 || protocol != 0x1) {
-            return ProxyInfo.invalid();
-        }
-
-        if (family == 0x1 && payload.length >= 12) {
-            String srcIp = ipString(payload, 0, 4);
-            String dstIp = ipString(payload, 4, 4);
-            int srcPort = u16(payload, 8);
-            int dstPort = u16(payload, 10);
-            return new ProxyInfo(true, srcIp, srcPort, dstIp, dstPort);
-        }
-        if (family == 0x2 && payload.length >= 36) {
-            String srcIp = ipString(payload, 0, 16);
-            String dstIp = ipString(payload, 16, 16);
-            int srcPort = u16(payload, 32);
-            int dstPort = u16(payload, 34);
-            return new ProxyInfo(true, srcIp, srcPort, dstIp, dstPort);
-        }
-        return ProxyInfo.invalid();
-    }
-
-    /**
-     * 尽量读取指定缓冲区，允许短读。
-     */
-    private int readSome(InputStream in, byte[] buf) throws IOException {
-        int off = 0;
-        while (off < buf.length) {
-            int n = in.read(buf, off, buf.length - off);
-            if (n < 0) {
-                return off == 0 ? -1 : off;
-            }
-            off += n;
-            if (n == 0) {
-                break;
-            }
-        }
-        return off;
     }
 
     /**
@@ -1380,14 +1613,14 @@ final class ServerProxyRuntime {
         return nextState.value();
     }
 
-    private void sendLoginDisconnect(Socket clientSocket, String message) {
-        if (clientSocket == null || message == null || message.trim().isEmpty()) {
+    /** 明文登录断开包（给没装 ZstdNet 的原版客户端）；载荷是现成的 JSON 文本组件。 */
+    private void sendLoginDisconnectJson(Socket clientSocket, String componentJson) {
+        if (clientSocket == null || componentJson == null || componentJson.isEmpty()) {
             return;
         }
-
         try {
             // 登录态断开包编码集中在 core.protocol.LoginDisconnect（客户端本地代理也复用同一份）。
-            if (!LoginDisconnect.trySend(clientSocket.getOutputStream(), message)) {
+            if (!LoginDisconnect.trySendJson(clientSocket.getOutputStream(), componentJson)) {
                 LOGGER.debug("[server] failed to send raw-login disconnect packet");
             }
         } catch (IOException e) {
@@ -1396,35 +1629,242 @@ final class ServerProxyRuntime {
     }
 
     /**
-     * 给仍处登录态的 <b>ZSTD</b> 客户端补发一条「压缩的」登录断开包，让玩家看到真实原因（如后端崩溃 / 不可用）。
-     * <p>与明文版 {@link #sendLoginDisconnect} 的区别：ZSTD 客户端的下行整条走 zstd 解压，明文写过去会被当作非法帧
+     * 给仍处登录态的 <b>ZSTD</b> 客户端补发一条「压缩的」登录断开包，让玩家看到真实原因（启动中 / 卡死 / 后端不可用 ...）。
+     * <p>与明文版 {@link #sendLoginDisconnectJson} 的区别：ZSTD 客户端的下行整条走 zstd 解压，明文写过去会被当作非法帧
      * 解不出 → 客户端只能笼统判为「无响应」。故此处必须把断开包压成一个 zstd 帧再写。仅在确为 ZSTD 客户端时调用。
      *
-     * @param useDictionary 是否按协商出的字典压缩（拨号阶段尚未协商时传 false）。
+     * @param useDictionary 是否按协商出的字典压缩
+     * @param componentJson 断开原因（JSON 文本组件，见 {@link EntryNotices}）
      */
-    private void sendCompressedLoginDisconnect(Socket clientSocket, ProxyConfig cfg, boolean useDictionary, String message) {
-        if (clientSocket == null || cfg == null || message == null || message.trim().isEmpty()) {
+    private void sendCompressedLoginDisconnect(Socket clientSocket, ProxyConfig cfg, boolean useDictionary, String componentJson) {
+        if (componentJson == null || componentJson.isEmpty()) {
+            return;
+        }
+        sendCompressedPacket(clientSocket, cfg, useDictionary, LoginDisconnect.buildPacketFromJson(componentJson));
+    }
+
+    /** 把一个完整的（含包长前缀的）原版包压成一个 zstd 帧写给 ZSTD 客户端，随后关闭连接输出。 */
+    private void sendCompressedPacket(Socket clientSocket, ProxyConfig cfg, boolean useDictionary, byte[] framedPacket) {
+        if (clientSocket == null || cfg == null || framedPacket == null) {
             return;
         }
         try {
             // 关闭 zstdOut 会写出帧尾并释放原生压缩上下文、同时关闭底层 socket 输出——本就要断开，正合适。
             try (OutputStream zstdOut = ZstdStreams.newCompressor(
                 clientSocket.getOutputStream(), cfg.level, cfg.compression, useDictionary)) {
-                zstdOut.write(LoginDisconnect.buildPacket(message));
+                zstdOut.write(framedPacket);
                 zstdOut.flush();
             }
         } catch (Exception e) {
-            LOGGER.debug("[server] failed to send compressed login disconnect: {}", e.toString());
+            LOGGER.debug("[server] failed to send compressed notice: {}", e.toString());
         }
     }
 
-    private String ipString(byte[] data, int offset, int len) throws IOException {
-        byte[] raw = Arrays.copyOfRange(data, offset, offset + len);
-        return InetAddress.getByAddress(raw).getHostAddress();
+    // ------------------------------------------------------------------ 服务器状态提示（启动中 / 关服中 / 卡死）
+
+    /** 一条「代为转告」的状态提示：登录断开文案 + 服务器列表 status JSON。 */
+    private static final class StateNotice {
+        private final String code;
+        private final String loginJson;
+        private final String statusJson;
+
+        private StateNotice(String code, String loginJson, String statusJson) {
+            this.code = code;
+            this.loginJson = loginJson;
+            this.statusJson = statusJson;
+        }
     }
 
-    private int u16(byte[] data, int offset) {
-        return ((data[offset] & 0xFF) << 8) | (data[offset + 1] & 0xFF);
+    /**
+     * 当前生命周期阶段要代为转告的提示；{@code null} = 正常转发。
+     * 只在专用服（含插件端）运行时生效：LAN 开房、Velocity（阶段恒为 UNKNOWN）一律不拦截。
+     */
+    private StateNotice currentStateNotice() {
+        if (runtimeMode != RuntimeMode.DEDICATED || !startupNotice) {
+            return null;
+        }
+        switch (ServerHealth.phase()) {
+            case STARTING: {
+                long elapsed = ServerHealth.bootElapsedMillis();
+                long lastBoot = ServerHealth.lastBootMillis();
+                return new StateNotice(EntryNotices.CODE_STARTING,
+                    EntryNotices.starting(elapsed, lastBoot), EntryNotices.startingStatus(elapsed, lastBoot));
+            }
+            case STOPPING:
+                return new StateNotice(EntryNotices.CODE_STOPPING, EntryNotices.stopping(), EntryNotices.stoppingStatus());
+            default:
+                return null;
+        }
+    }
+
+    /** 主线程停滞超过 freeze_notice_after 时，给服务器列表合成「卡顿中」status；否则 null（照常透传）。 */
+    private String frozenStatusIfStalled() {
+        if (runtimeMode != RuntimeMode.DEDICATED) {
+            return null;
+        }
+        long threshold = freezeNoticeAfterMs;
+        if (threshold <= 0L) {
+            return null;
+        }
+        long stalled = ServerHealth.stalledMillis();
+        return stalled >= threshold ? EntryNotices.frozenStatus(stalled) : null;
+    }
+
+    /**
+     * 给服务器列表 ping 回一份合成的 status 响应（明文），并按原版回应随后的 ping（否则列表里看不到延迟）。
+     * 握手 + status 请求已被 {@link #detectClientMode} 读走，这里直接回响应即可。
+     */
+    private void answerRawStatus(Socket clientSocket, PushbackInputStream in, String statusJson) {
+        try {
+            OutputStream out = clientSocket.getOutputStream();
+            out.write(PacketIo.framePacket(LoginDisconnect.stringPacketPayload(0, statusJson)));
+            out.flush();
+            applyReadTimeout(clientSocket, Duration.ofSeconds(2));
+            byte[] pingWire = tryReadPacketWire(in, 2000);
+            if (pingWire != null && pingWire.length > 0) {
+                byte[] ping = PacketIo.extractPacketPayload(pingWire);
+                VarIntRead id = VarIntCodec.read(ping, 0, ping.length);
+                if (id != null && id.value() == 1) {
+                    out.write(pingWire);
+                    out.flush();
+                }
+            }
+        } catch (Exception e) {
+            LOGGER.debug("[server] synthesized status reply failed: {}", e.toString());
+        }
+    }
+
+    /**
+     * 启动中 / 关服中收到 ZSTD 连接：读出客户端的压缩握手，status 探测（ZstdProbe）回压缩 status，
+     * 登录回压缩断开包；不拨后端。
+     */
+    private void respondZstdStateNotice(
+        Socket clientSocket,
+        PushbackInputStream pushIn,
+        ProxyConfig cfg,
+        byte[] upstreamDict,
+        boolean downstreamDict,
+        StateNotice notice,
+        String guardIp
+    ) {
+        int nextState = 2;
+        InputStream zstdIn = null;
+        try {
+            applyReadTimeout(clientSocket, Duration.ofSeconds(5));
+            zstdIn = ZstdStreams.newDecompressor(pushIn, cfg.compression, upstreamDict);
+            byte[] handshake = PacketIo.readPacket(zstdIn, 64 * 1024);
+            Integer parsed = extractHandshakeNextState(handshake);
+            if (parsed != null) {
+                nextState = parsed;
+            }
+        } catch (Exception e) {
+            // 读不出握手：多半是客户端已走；仍按登录回一条断开包（写失败会被吞掉）。
+            LOGGER.debug("[server] state notice: could not read handshake from {}: {}", guardIp, e.toString());
+        }
+        byte[] packet = nextState == 1
+            ? PacketIo.framePacket(LoginDisconnect.stringPacketPayload(0, notice.statusJson))
+            : LoginDisconnect.buildPacketFromJson(notice.loginJson);
+        if (nextState != 1) {
+            LOGGER.debug("[server] told {} the server is not ready (ZN-{})", guardIp, notice.code);
+        }
+        sendCompressedPacket(clientSocket, cfg, downstreamDict, packet);
+        if (zstdIn != null) {
+            try {
+                zstdIn.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** 后端拨号失败的人话描述（写进 S04 的详情行）。 */
+    private static String describeDialError(ProxyConfig cfg, IOException e) {
+        String target = cfg == null ? "?" : String.valueOf(cfg.target);
+        if (e instanceof ConnectException) {
+            return "后端端口 " + target + " 拒绝连接（" + e.getMessage() + "）";
+        }
+        if (e instanceof SocketTimeoutException) {
+            return "连接后端 " + target + " 超时";
+        }
+        if (e instanceof NoRouteToHostException) {
+            return "到后端 " + target + " 没有路由（" + e.getMessage() + "）";
+        }
+        if (e instanceof UnknownHostException) {
+            return "无法解析后端地址 " + target;
+        }
+        return e.toString();
+    }
+
+    /**
+     * 「首个后端字节」闸门：保证「正常下行」与「卡死看门狗的断开包」二者只有一个能往客户端写，绝不交错。
+     */
+    static final class FirstByteGate {
+        private static final int UNDECIDED = 0;
+        private static final int STREAM = 1;
+        private static final int WATCHDOG = 2;
+        private final AtomicInteger state = new AtomicInteger(UNDECIDED);
+
+        /** 下行收到后端字节时调用；返回 false 表示看门狗已接管，不得再写。 */
+        boolean claimForStream() {
+            int current = state.get();
+            if (current == STREAM) {
+                return true;
+            }
+            return state.compareAndSet(UNDECIDED, STREAM) || state.get() == STREAM;
+        }
+
+        boolean claimForWatchdog() {
+            return state.compareAndSet(UNDECIDED, WATCHDOG);
+        }
+
+        boolean isUndecided() {
+            return state.get() == UNDECIDED;
+        }
+    }
+
+    /**
+     * 主线程卡死看门狗：登录转发给后端后，若后端一直没回任何字节、且服务器主线程已停滞超过 freeze_notice_after，
+     * 就抢在客户端 15s 登录超时之前发一条「服务器主线程已 N 秒没有响应」。后端只要回了任何字节就立即失效——
+     * 所以它只会在「确实卡住」时说话，绝不会因为心跳缺失而误拦正常登录。
+     */
+    private void armFreezeWatchdog(Socket clientSocket, Socket upstream, ProxyConfig cfg, boolean useDictionary,
+                                   FirstByteGate gate, String guardIp) {
+        final long threshold = freezeNoticeAfterMs;
+        final ScheduledExecutorService timer = statsTicker;
+        if (threshold <= 0L || timer == null || runtimeMode != RuntimeMode.DEDICATED
+            || ServerHealth.phase() != ServerHealth.Phase.RUNNING) {
+            return;
+        }
+        final long armedAt = System.currentTimeMillis();
+        final java.util.concurrent.atomic.AtomicReference<ScheduledFuture<?>> handle = new java.util.concurrent.atomic.AtomicReference<>();
+        Runnable check = () -> {
+            if (!gate.isUndecided() || clientSocket.isClosed()) {
+                cancelQuietly(handle.get());
+                return;
+            }
+            long stalled = ServerHealth.stalledMillis();
+            if (stalled >= threshold && gate.claimForWatchdog()) {
+                cancelQuietly(handle.get());
+                LOGGER.warn("[zstdnet-server] login from {} is waiting on a frozen server (main thread stalled {} ms); told the player (ZN-S02).",
+                    guardIp, stalled);
+                sendCompressedLoginDisconnect(clientSocket, cfg, useDictionary, EntryNotices.frozen(stalled));
+                closeSocket(upstream);
+                return;
+            }
+            if (System.currentTimeMillis() - armedAt >= FREEZE_WATCHDOG_LAST_CHECK_MS) {
+                cancelQuietly(handle.get());
+            }
+        };
+        try {
+            handle.set(timer.scheduleAtFixedRate(check, FREEZE_WATCHDOG_FIRST_CHECK_MS, FREEZE_WATCHDOG_PERIOD_MS, TimeUnit.MILLISECONDS));
+        } catch (RejectedExecutionException ignored) {
+            // 运行时正在停：不需要看门狗。
+        }
+    }
+
+    private static void cancelQuietly(ScheduledFuture<?> future) {
+        if (future != null) {
+            future.cancel(false);
+        }
     }
 
     /**
@@ -1627,8 +2067,12 @@ final class ServerProxyRuntime {
         long maxRatePerConnBps = parseLong(props.getProperty("max_rate_per_conn_bps"), 0L);
         long maxRateGlobalBps = parseLong(props.getProperty("max_rate_global_bps"), 0L);
         int burstBytes = parseInt(props.getProperty("burst_bytes"), DEFAULT_BURST_BYTES);
-        boolean trustProxyProtocol = Boolean.parseBoolean(props.getProperty("trust_proxy_protocol", "false").trim());
-        Set<String> trustedProxyIps = parseTrustedProxyIps(props.getProperty("trusted_proxy_ips", DEFAULT_TRUSTED_PROXY_IPS));
+        ProxyProtocol.Mode proxyProtocol = parseProxyProtocolMode(props);
+        IpAllowList trustedProxyIps = parseTrustedProxyIps(props.getProperty("trusted_proxy_ips", DEFAULT_TRUSTED_PROXY_IPS));
+        // 状态提示（启动中 / 卡死 / 关服）：不进 ProxyConfig（不影响连接参数的相等性判断），作为运行时开关单独保存。
+        this.startupNotice = Boolean.parseBoolean(props.getProperty("startup_notice", "true").trim());
+        Duration freezeNotice = parseDuration(props.getProperty("freeze_notice_after"), DEFAULT_FREEZE_NOTICE_AFTER);
+        this.freezeNoticeAfterMs = freezeNotice.isNegative() ? 0L : freezeNotice.toMillis();
         CompressionOptions compression = loadCompressionOptions(props, path);
         TransformOptions transform = loadTransformOptions(props);
         CacheMode chunkCache = CacheMode.parse(props.getProperty("chunk_cache", "auto"));
@@ -1671,7 +2115,7 @@ final class ServerProxyRuntime {
             maxRatePerConnBps,
             maxRateGlobalBps,
             burstBytes,
-            trustProxyProtocol,
+            proxyProtocol,
             trustedProxyIps,
             compression,
             voiceTransport,
@@ -1895,21 +2339,37 @@ final class ServerProxyRuntime {
         }
     }
 
-    private Set<String> parseTrustedProxyIps(String raw) {
-        LinkedHashSet<String> ips = new LinkedHashSet<>();
+    /** 解析 trusted_proxy_ips（单 IP / CIDR，IPv4 / IPv6）；留空回退默认回环名单，非法条目打一次 WARN。 */
+    private IpAllowList parseTrustedProxyIps(String raw) {
         String source = raw == null || raw.trim().isEmpty() ? DEFAULT_TRUSTED_PROXY_IPS : raw;
-        for (String item : source.split(",")) {
-            String value = item.trim();
-            if (!value.isEmpty()) {
-                ips.add(value);
-            }
+        IpAllowList list = IpAllowList.parse(source);
+        if (!list.invalidEntries().isEmpty()) {
+            LOGGER.warn("[zstdnet-server] trusted_proxy_ips: ignored invalid entries {} (use literal IPs or CIDR such as 192.168.1.0/24; host names are not resolved).",
+                list.invalidEntries());
         }
-        if (ips.isEmpty()) {
-            ips.add("127.0.0.1");
-            ips.add("::1");
-            ips.add("0:0:0:0:0:0:0:1");
+        if (list.isEmpty()) {
+            return IpAllowList.parse(DEFAULT_TRUSTED_PROXY_IPS);
         }
-        return Collections.unmodifiableSet(new LinkedHashSet<>(ips));
+        return list;
+    }
+
+    /**
+     * 解析 proxy_protocol；缺省时兼容旧键 trust_proxy_protocol（true → required，否则 off），保证老配置行为不变。
+     * 新生成的配置文件会显式写入 proxy_protocol=optional（见 ServerProxyConfigFile / buildDefaultConfig）。
+     */
+    static ProxyProtocol.Mode parseProxyProtocolMode(Properties props) {
+        boolean legacyTrust = Boolean.parseBoolean(props.getProperty("trust_proxy_protocol", "false").trim());
+        ProxyProtocol.Mode legacy = legacyTrust ? ProxyProtocol.Mode.REQUIRED : ProxyProtocol.Mode.OFF;
+        String raw = props.getProperty("proxy_protocol");
+        if (raw == null || raw.trim().isEmpty()) {
+            return legacy;
+        }
+        ProxyProtocol.Mode parsed = ProxyProtocol.Mode.parse(raw, null);
+        if (parsed == null) {
+            LOGGER.warn("[zstdnet-server] unknown proxy_protocol='{}' (expected off / optional / required); using {}.", raw.trim(), legacy.configValue());
+            return legacy;
+        }
+        return parsed;
     }
 
     private static Set<String> parseIpList(String raw) {
@@ -2032,15 +2492,20 @@ final class ServerProxyRuntime {
             + "# 令牌桶突发容量（字节）。\n"
             + "burst_bytes=${BURST_BYTES}\n"
             + "\n"
-            + "# 如果玩家是通过 frp / 反代进服，并且你想让后端看到玩家真实 IP，就改成 true。\n"
-            + "# 普通直连、本机测试、局域网、公网直连都保持 false。\n"
-            + "# 改成 true 后，直接连 zstdnet 入口端口但不带 PROXY v2 头的连接会被拒绝。\n"
-            + "trust_proxy_protocol=false\n"
+            + "# frp / 反代发来的 PROXY protocol 头（v1 / v2）怎么处理，用来还原玩家真实 IP：\n"
+            + "#   off = 不采信；optional = 混合（名单内带头就用真实 IP，不带头当直连；推荐）；\n"
+            + "#   required = 只接受名单内且带头的连接（等同旧版 trust_proxy_protocol=true）。\n"
+            + "proxy_protocol=optional\n"
             + "\n"
-            + "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。\n"
-            + "# frpc 和服务端在同一台机器时不用改，保持 127.0.0.1 即可。\n"
-            + "# 如果 frpc 在另一台机器，就填那台机器连接到本服务器时使用的内网 IP。\n"
-            + "trusted_proxy_ips=${TRUSTED_PROXY_IPS}\n")
+            + "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。逗号分隔，支持单个 IP 和 CIDR（如 192.168.1.0/24）。\n"
+            + "# frpc 和服务端在同一台机器时不用改；frpc 在另一台机器时，填那台机器连到本服务器使用的 IP 或网段。\n"
+            + "trusted_proxy_ips=${TRUSTED_PROXY_IPS}\n"
+            + "\n"
+            + "# 服务器状态提示：启动中 / 关服中 / 主线程卡死时，告诉进服玩家真实状态（而不是误报成没装 ZstdNet）。\n"
+            + "startup_notice=true\n"
+            + "\n"
+            + "# 服务器主线程停滞多久后，把「主线程已 N 秒没有响应」告诉正在进服的玩家。0 = 关闭。\n"
+            + "freeze_notice_after=10s\n")
             .replace("${LEVEL}", String.valueOf(DEFAULT_ZSTD_LEVEL))
             .replace("${MAX_CONN}", String.valueOf(DEFAULT_MAX_CONN_PER_IP))
             .replace("${MAX_REQ}", String.valueOf(DEFAULT_MAX_REQ_PER_WINDOW))
@@ -2146,15 +2611,20 @@ final class ServerProxyRuntime {
             + "# 令牌桶突发容量（字节）。\n"
             + "burst_bytes=${BURST_BYTES}\n"
             + "\n"
-            + "# 如果玩家是通过 frp / 反代进服，并且你想让后端看到玩家真实 IP，就改成 true。\n"
-            + "# 普通直连、本机测试、局域网、公网直连都保持 false。\n"
-            + "# 改成 true 后，直接连 zstdnet 入口端口但不带 PROXY v2 头的连接会被拒绝。\n"
-            + "trust_proxy_protocol=false\n"
+            + "# frp / 反代发来的 PROXY protocol 头（v1 / v2）怎么处理，用来还原玩家真实 IP：\n"
+            + "#   off = 不采信；optional = 混合（名单内带头就用真实 IP，不带头当直连；推荐）；\n"
+            + "#   required = 只接受名单内且带头的连接（等同旧版 trust_proxy_protocol=true）。\n"
+            + "proxy_protocol=optional\n"
             + "\n"
-            + "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。\n"
-            + "# frpc 和服务端在同一台机器时不用改，保持 127.0.0.1 即可。\n"
-            + "# 如果 frpc 在另一台机器，就填那台机器连接到本服务器时使用的内网 IP。\n"
-            + "trusted_proxy_ips=${TRUSTED_PROXY_IPS}\n")
+            + "# 允许哪些机器转发“玩家真实 IP”给 zstdnet。逗号分隔，支持单个 IP 和 CIDR（如 192.168.1.0/24）。\n"
+            + "# frpc 和服务端在同一台机器时不用改；frpc 在另一台机器时，填那台机器连到本服务器使用的 IP 或网段。\n"
+            + "trusted_proxy_ips=${TRUSTED_PROXY_IPS}\n"
+            + "\n"
+            + "# 服务器状态提示：启动中 / 关服中 / 主线程卡死时，告诉进服玩家真实状态（而不是误报成没装 ZstdNet）。\n"
+            + "startup_notice=true\n"
+            + "\n"
+            + "# 服务器主线程停滞多久后，把「主线程已 N 秒没有响应」告诉正在进服的玩家。0 = 关闭。\n"
+            + "freeze_notice_after=10s\n")
             .replace("${LISTEN_PORT}", String.valueOf(mcServerPort))
             .replace("${TARGET_PORT}", String.valueOf(defaultAutoTargetPort(mcServerPort)))
             .replace("${VOICE_PORT}", String.valueOf(mcServerPort))
@@ -2568,65 +3038,6 @@ final class ServerProxyRuntime {
         }
     }
 
-    /**
-     * PROXY protocol 解析结果模块。
-     */
-    private static final class ProxyInfo {
-        private final boolean valid;
-        private final String sourceIp;
-        private final int sourcePort;
-        private final String targetIp;
-        private final int targetPort;
-
-        private ProxyInfo(boolean valid, String sourceIp, int sourcePort, String targetIp, int targetPort) {
-            this.valid = valid;
-            this.sourceIp = sourceIp;
-            this.sourcePort = sourcePort;
-            this.targetIp = targetIp;
-            this.targetPort = targetPort;
-        }
-
-        public boolean valid() { return this.valid; }
-        public String sourceIp() { return this.sourceIp; }
-        public int sourcePort() { return this.sourcePort; }
-        public String targetIp() { return this.targetIp; }
-        public int targetPort() { return this.targetPort; }
-
-        static ProxyInfo invalid() {
-            return new ProxyInfo(false, null, 0, null, 0);
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof ProxyInfo)) {
-                return false;
-            }
-            ProxyInfo other = (ProxyInfo) o;
-            return this.valid == other.valid
-                && this.sourcePort == other.sourcePort
-                && this.targetPort == other.targetPort
-                && Objects.equals(this.sourceIp, other.sourceIp)
-                && Objects.equals(this.targetIp, other.targetIp);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(valid, sourceIp, sourcePort, targetIp, targetPort);
-        }
-
-        @Override
-        public String toString() {
-            return "ProxyInfo[valid=" + valid
-                + ", sourceIp=" + sourceIp
-                + ", sourcePort=" + sourcePort
-                + ", targetIp=" + targetIp
-                + ", targetPort=" + targetPort + "]";
-        }
-    }
-
     private static final class BindResult {
         private final ServerSocket listener;
         private final ProxyConfig config;
@@ -2872,8 +3283,8 @@ final class ServerProxyRuntime {
         private final long maxRatePerConnBps;
         private final long maxRateGlobalBps;
         private final int burstBytes;
-        private final boolean trustProxyProtocol;
-        private final Set<String> trustedProxyIps;
+        private final ProxyProtocol.Mode proxyProtocol;
+        private final IpAllowList trustedProxyIps;
         private final CompressionOptions compression;
         private final String voiceTransport;
         private final String extraUdpPorts;
@@ -2908,8 +3319,8 @@ final class ServerProxyRuntime {
             long maxRatePerConnBps,
             long maxRateGlobalBps,
             int burstBytes,
-            boolean trustProxyProtocol,
-            Set<String> trustedProxyIps,
+            ProxyProtocol.Mode proxyProtocol,
+            IpAllowList trustedProxyIps,
             CompressionOptions compression,
             String voiceTransport,
             String extraUdpPorts,
@@ -2943,7 +3354,7 @@ final class ServerProxyRuntime {
             this.maxRatePerConnBps = maxRatePerConnBps;
             this.maxRateGlobalBps = maxRateGlobalBps;
             this.burstBytes = burstBytes;
-            this.trustProxyProtocol = trustProxyProtocol;
+            this.proxyProtocol = proxyProtocol;
             this.trustedProxyIps = trustedProxyIps;
             this.compression = compression;
             this.voiceTransport = voiceTransport;
@@ -2979,8 +3390,8 @@ final class ServerProxyRuntime {
         public long maxRatePerConnBps() { return this.maxRatePerConnBps; }
         public long maxRateGlobalBps() { return this.maxRateGlobalBps; }
         public int burstBytes() { return this.burstBytes; }
-        public boolean trustProxyProtocol() { return this.trustProxyProtocol; }
-        public Set<String> trustedProxyIps() { return this.trustedProxyIps; }
+        public ProxyProtocol.Mode proxyProtocol() { return this.proxyProtocol; }
+        public IpAllowList trustedProxyIps() { return this.trustedProxyIps; }
         public CompressionOptions compression() { return this.compression; }
         public String voiceTransport() { return this.voiceTransport; }
         public String extraUdpPorts() { return this.extraUdpPorts; }
@@ -3016,7 +3427,7 @@ final class ServerProxyRuntime {
                 maxRatePerConnBps,
                 maxRateGlobalBps,
                 burstBytes,
-                trustProxyProtocol,
+                proxyProtocol,
                 trustedProxyIps,
                 compression,
                 voiceTransport,
@@ -3055,7 +3466,7 @@ final class ServerProxyRuntime {
                 maxRatePerConnBps,
                 maxRateGlobalBps,
                 burstBytes,
-                trustProxyProtocol,
+                proxyProtocol,
                 trustedProxyIps,
                 newCompression,
                 voiceTransport,
@@ -3094,7 +3505,7 @@ final class ServerProxyRuntime {
                 maxRatePerConnBps,
                 maxRateGlobalBps,
                 burstBytes,
-                trustProxyProtocol,
+                proxyProtocol,
                 trustedProxyIps,
                 compression,
                 voiceTransport,
@@ -3141,7 +3552,7 @@ final class ServerProxyRuntime {
                 maxRatePerConnBps,
                 maxRateGlobalBps,
                 burstBytes,
-                trustProxyProtocol,
+                proxyProtocol,
                 trustedProxyIps,
                 compression,
                 voiceTransport,
@@ -3189,7 +3600,7 @@ final class ServerProxyRuntime {
                 && this.maxRatePerConnBps == other.maxRatePerConnBps
                 && this.maxRateGlobalBps == other.maxRateGlobalBps
                 && this.burstBytes == other.burstBytes
-                && this.trustProxyProtocol == other.trustProxyProtocol
+                && this.proxyProtocol == other.proxyProtocol
                 && Objects.equals(this.listen, other.listen)
                 && Objects.equals(this.target, other.target)
                 && Objects.equals(this.voiceChatListen, other.voiceChatListen)
@@ -3217,7 +3628,7 @@ final class ServerProxyRuntime {
         public int hashCode() {
             return Objects.hash(enabled, autoTakeover, listen, target, voiceChatPassthrough, voiceChatListen,
                 voiceChatTarget, level, maxConnPerIp, maxReqPerWindow, window, banDuration, statsInterval,
-                flushInterval, idleTimeout, maxRatePerConnBps, maxRateGlobalBps, burstBytes, trustProxyProtocol,
+                flushInterval, idleTimeout, maxRatePerConnBps, maxRateGlobalBps, burstBytes, proxyProtocol,
                 trustedProxyIps, compression, voiceTransport, extraUdpPorts, transform, chunkCache,
                 maxGlobalConn, maxGlobalReqPerWindow, maxLoginPerWindow, lockdownDuration, handshakeTimeout,
                 lockdownLoginInterval, floodBypassIps, flashSession, banPermanentAfter);
@@ -3243,7 +3654,7 @@ final class ServerProxyRuntime {
                 + ", maxRatePerConnBps=" + maxRatePerConnBps
                 + ", maxRateGlobalBps=" + maxRateGlobalBps
                 + ", burstBytes=" + burstBytes
-                + ", trustProxyProtocol=" + trustProxyProtocol
+                + ", proxyProtocol=" + proxyProtocol
                 + ", trustedProxyIps=" + trustedProxyIps
                 + ", compression=" + compression
                 + ", voiceTransport=" + voiceTransport

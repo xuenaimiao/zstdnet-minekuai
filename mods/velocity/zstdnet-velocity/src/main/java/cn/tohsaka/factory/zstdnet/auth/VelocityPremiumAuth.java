@@ -156,6 +156,8 @@ public final class VelocityPremiumAuth {
             sessionConfig,
             ServerProxyConfigFile.readPremiumPassRealIp(),
             ServerProxyConfigFile.readPremiumUuidGuard());
+        // 被正版身份保护拦下的玩家能否在断开界面自助「改用离线身份进入」（见 PremiumGuardAck）。
+        PremiumAuthState.setGuardSelfService(ServerProxyConfigFile.readPremiumGuardSelfService());
 
         executor = Executors.newCachedThreadPool(r -> {
             Thread t = new Thread(r, "zstdnet-premium-auth");

@@ -22,6 +22,7 @@
 package cn.tohsaka.factory.zstdnet;
 
 import cn.tohsaka.factory.zstdnet.client.ClientProxyPublisher;
+import cn.tohsaka.factory.zstdnet.client.DisconnectScreenAddon;
 import cn.tohsaka.factory.zstdnet.network.DictionarySync;
 import cn.tohsaka.factory.zstdnet.network.LanCompressionSync;
 import cn.tohsaka.factory.zstdnet.network.VoicePortSync;
@@ -57,6 +58,7 @@ public class Zstdnet {
         VoicePortSync.init(modEventBus);
         if (FMLEnvironment.getDist() == Dist.CLIENT) {
             ClientProxyPublisher.init(modContainer);
+            DisconnectScreenAddon.init();
         }
         ServerProxyBootstrap.init();
         LOGGER.info("zstdnet loaded");

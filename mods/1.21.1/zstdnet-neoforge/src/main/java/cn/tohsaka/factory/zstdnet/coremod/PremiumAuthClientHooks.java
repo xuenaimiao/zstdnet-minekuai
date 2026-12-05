@@ -21,6 +21,7 @@
 
 package cn.tohsaka.factory.zstdnet.coremod;
 
+import cn.tohsaka.factory.zstdnet.proxy.ConnectionDiagnostics;
 import cn.tohsaka.factory.zstdnet.auth.PremiumAuthProtocol;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
@@ -77,8 +78,11 @@ public final class PremiumAuthClientHooks {
                 User user = minecraft.getUser();
                 minecraft.getMinecraftSessionService().joinServer(
                     user.getProfileId(), user.getAccessToken(), serverId);
+                ConnectionDiagnostics.clearAuthFailure();
             } catch (Throwable t) {
-                LOGGER.debug("[zstdnet-client] premium joinServer failed (offline session?): {}", t.toString());
+                // 离线启动器 / 会话过期 / 验证服务器连不上：记下真实原因（WARN 日志 + 断开界面诊断行），
+                // 以前这里只打 DEBUG 就吞掉，服务端拒绝后玩家只能看到笼统的「正版验证失败」。仍由服务端按策略处理。
+                ConnectionDiagnostics.recordAuthFailure(t);
             } finally {
                 connection.send(new ServerboundCustomQueryAnswerPacket(transactionId, null));
             }

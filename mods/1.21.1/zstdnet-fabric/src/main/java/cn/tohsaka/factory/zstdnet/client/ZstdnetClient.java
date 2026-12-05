@@ -41,6 +41,7 @@ public final class ZstdnetClient implements ClientModInitializer {
         VoicePortSync.initClient();
         PremiumAuthSync.initClient();
         ClientProxyPublisher.init();
+        DisconnectScreenAddon.init();
         LOGGER.info("zstdnet client loaded");
     }
 }

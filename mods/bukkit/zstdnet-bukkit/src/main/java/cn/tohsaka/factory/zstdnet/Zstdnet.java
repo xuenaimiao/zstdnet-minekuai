@@ -28,6 +28,9 @@ import cn.tohsaka.factory.zstdnet.platform.Platforms;
 import cn.tohsaka.factory.zstdnet.server.ServerProxyBootstrap;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.Listener;
+import org.bukkit.event.server.ServerLoadEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
@@ -37,7 +40,8 @@ import org.bukkit.plugin.java.JavaPlugin;
  * MC 服务器照常占用 server-port 给原版玩家直连；本插件在另一个监听端口上启动 zstd 代理，
  * 把装了 ZstdNet 客户端 mod 的玩家的压缩流量解压后转发回本机后端端口。
  */
-public final class Zstdnet extends JavaPlugin {
+public final class Zstdnet extends JavaPlugin implements Listener {
+    private boolean realIpInitialized;
 
     @Override
     public void onEnable() {
@@ -46,12 +50,32 @@ public final class Zstdnet extends JavaPlugin {
         ServerProxyBootstrap.initBukkit(this);
         // 进服时把探测到的语音端口下发给 ZstdNet 客户端 mod（零配置兼容各类语音 mod）。
         VoicePortSync.init(this);
-        // 还原经代理进来的玩家真实 IP（否则后端只看得到 127.0.0.1）。
+        getServer().getPluginManager().registerEvents(this, this);
+        if (ServerProxyBootstrap.serverAlreadyLoaded()) {
+            initRealIpForwarding();
+        }
+        // 否则（load: STARTUP，世界尚未加载、MC 的 netty 监听可能还没绑定）：等 ServerLoadEvent 再挂真实 IP 还原。
+    }
+
+    /** 服务器启动完成：结束「启动中」提示，并在 MC 监听已就绪后挂上真实 IP 还原。 */
+    @EventHandler
+    public void onServerLoad(ServerLoadEvent event) {
+        ServerProxyBootstrap.onServerLoaded();
+        initRealIpForwarding();
+    }
+
+    /** 还原经代理进来的玩家真实 IP（否则后端只看得到 127.0.0.1）。只挂一次。 */
+    private void initRealIpForwarding() {
+        if (realIpInitialized) {
+            return;
+        }
+        realIpInitialized = true;
         RealIpForwarding.init(this);
     }
 
     @Override
     public void onDisable() {
+        realIpInitialized = false;
         RealIpForwarding.shutdown();
         ServerProxyBootstrap.shutdown();
     }

@@ -26,6 +26,8 @@ import cn.tohsaka.factory.zstdnet.core.compress.ZstdStreams;
 import cn.tohsaka.factory.zstdnet.core.io.StreamTransfer;
 import cn.tohsaka.factory.zstdnet.core.protocol.ByteArrayOps;
 import cn.tohsaka.factory.zstdnet.core.protocol.LoginDisconnect;
+import cn.tohsaka.factory.zstdnet.core.protocol.TextComponentJson;
+import cn.tohsaka.factory.zstdnet.auth.PremiumGuardAck;
 import cn.tohsaka.factory.zstdnet.core.protocol.PacketIo;
 import cn.tohsaka.factory.zstdnet.core.protocol.VarIntCodec;
 import cn.tohsaka.factory.zstdnet.core.protocol.VarIntRead;
@@ -58,6 +60,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.net.ConnectException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -104,37 +108,61 @@ public final class LocalZstdNet {
     private static volatile long clientCachePersistBytes = ChunkCacheFormat.DEFAULT_PERSIST_BYTES;
 
     // 登录态友好断开提示：客户端装了 ZstdNet 而连接在登录阶段失败时，原版只会显示无原因的「连接中断」。
-    // 本地代理据此主动合成一个登录断开包，让玩家在原版断开界面看到明确原因，而不是一脸懵的「连接中断」。
+    // 本地代理据此主动合成一个登录断开包，让玩家在原版断开界面看到明确原因。
     //
-    // 关键：登录阶段“一个有效解压字节都没产出”有多种本质不同的成因，绝不能一律归因为「没装 zstd」（否则服务器
-    // 异常崩溃 / 重启 / FRP 背后后端已死时会被误报为「未安装 zstd」）。按对端实际回了什么字节来判别失败模式，
-    // 见 classifyNoProduce：
-    //   - 对端一字节都没回（崩溃 / 重启 / 原版服把魔数当垃圾后静默断）→ 中性 NO_RESPONSE（两种可能并列）；
-    //   - 对端回了像 zstd 帧的字节却解不出（后端握手中途崩了）→ SERVER_DROPPED（可能崩溃/重启）；
-    //   - 对端回了 >=4 个明显非 zstd 的字节（确有证据对端不会说 ZSTD）→ 确指 NO_BACKEND（真没装）。
-    private static final String DISCONNECT_NO_BACKEND =
-        "ZstdNet：无法与服务器建立压缩连接。\n\n"
-        + "已连接到服务器，但对方没有运行 ZstdNet 服务端（或服务端未启用 / 版本不匹配 / 连接被拒绝）。\n"
-        + "请联系服主在服务器安装并启用 ZstdNet 服务端；\n"
-        + "若该服务器本就没有 ZstdNet，可在客户端配置 zstdnet-client.toml 中关闭后再连接。\n\n"
-        + "This server has no ZstdNet backend. Ask the admin to install it, or disable ZstdNet on the client.";
-    // 对端一字节都没回：成因模糊——可能服务器没装/没启用 ZstdNet，也可能服务器正在重启或已崩溃。两种可能并列，绝不确指。
-    private static final String DISCONNECT_NO_RESPONSE =
-        "ZstdNet：服务器无响应。\n\n"
-        + "已连上服务器，但对方没有返回任何数据。可能服务器未安装 / 未启用 ZstdNet 服务端，\n"
-        + "也可能服务器正在重启或已崩溃。请稍后重试；\n"
-        + "若确认该服务器本就没有 ZstdNet，可在客户端配置 zstdnet-client.toml 中关闭后再连接。\n\n"
-        + "No response from the server: it may not run ZstdNet, or it may be restarting / crashed. "
-        + "Retry later, or disable ZstdNet in zstdnet-client.toml if this server has no ZstdNet.";
-    // 对端回了像 zstd 帧的字节却没能解出有效内容：典型是后端在登录握手期间崩溃/断开，发了半个帧就没了。
-    private static final String DISCONNECT_SERVER_DROPPED =
-        "ZstdNet：与服务器的连接在握手期间意外中断。\n\n"
-        + "服务器可能正在重启或已崩溃，请稍后重试。\n\n"
-        + "The connection dropped during handshake; the server may be restarting or has crashed. Please retry later.";
-    private static final String DISCONNECT_UNREACHABLE =
-        "ZstdNet：无法连接到服务器。\n\n"
-        + "服务器可能已离线，或地址 / 端口填写有误。\n\n"
-        + "ZstdNet could not reach the server (it may be offline, or the address/port is wrong).";
+    // 原则：标题写「真实发生了什么」（连不上 / 对方立即断开 / 没有回应 / 握手中断），ZstdNet 只出现在页脚错误码；
+    // 绝不把「成因模糊」的情况一律说成「没装 ZstdNet」——服务器还在启动、刚崩溃、隧道后面没开服都会表现为同样的字节。
+    // 只有对端确实回了 >=4 个明显非 zstd 的字节（ZN-C01），才说「这个地址后面不是 ZstdNet 服务器」。
+    // 文案走翻译键（客户端一定带着本模组的语言文件），按玩家语言显示；见 assets/zstdnet/lang。
+    static final String CODE_UNREACHABLE = "N01";
+    static final String CODE_CLOSED = "N02";
+    static final String CODE_DROPPED = "N03";
+    static final String CODE_NO_RESPONSE = "N04";
+    static final String CODE_NOT_ZSTD = "C01";
+
+    /** 拼一条分层提示：标题（黄）/ 正文（白）/ 可选的「近期正常」提示（青）/ 详情（灰）/ 页脚错误码（深灰）。 */
+    private static String noticeJson(String code, String titleKey, String bodyKey, String[] bodyArgs,
+                                     String knownHint, String detail) {
+        TextComponentJson.MessageBuilder b = new TextComponentJson.MessageBuilder()
+            .translated(titleKey, null, TextComponentJson.YELLOW, true)
+            .translated(bodyKey, null, TextComponentJson.WHITE, false, bodyArgs);
+        if (knownHint != null) {
+            b.translated("zstdnet.disconnect.hint.known_server", null, TextComponentJson.AQUA, false, knownHint);
+        }
+        if (detail != null && !detail.isEmpty()) {
+            b.translated("zstdnet.disconnect.detail", null, TextComponentJson.GRAY, false, detail);
+        }
+        return b.gap()
+            .translated("zstdnet.disconnect.footer", null, TextComponentJson.DARK_GRAY, false, code)
+            .build();
+    }
+
+    /** 该地址近期是否正常走通过 ZSTD；是则返回「多久以前」，否则 null。 */
+    private static String knownServerHint(String displayHost, int displayPort) {
+        long last = KnownZstdServers.lastSuccessMillis(displayHost, displayPort);
+        return last > 0L ? KnownZstdServers.ago(System.currentTimeMillis() - last) : null;
+    }
+
+    /** N01：连不上（按异常类型细分：拒绝 / 超时 / 域名解析失败 / 其它）。 */
+    static String unreachableMessage(String address, IOException error, String knownHint) {
+        String bodyKey;
+        String[] args;
+        if (error instanceof UnknownHostException) {
+            bodyKey = "zstdnet.disconnect.unreachable.dns";
+            args = new String[]{address};
+        } else if (error instanceof ConnectException) {
+            bodyKey = "zstdnet.disconnect.unreachable.refused";
+            args = new String[]{address};
+        } else if (error instanceof SocketTimeoutException) {
+            bodyKey = "zstdnet.disconnect.unreachable.timeout";
+            args = new String[]{address};
+        } else {
+            bodyKey = "zstdnet.disconnect.unreachable.other";
+            args = new String[]{address};
+        }
+        return noticeJson(CODE_UNREACHABLE, "zstdnet.disconnect.unreachable.title", bodyKey, args,
+            knownHint, ConnectionDiagnostics.describe(error));
+    }
 
     /**
      * 「整条下行无有效产出」时的失败模式判别结果。把分类与具体文案解耦，便于单测断言意图而非措辞。
@@ -443,7 +471,14 @@ public final class LocalZstdNet {
             if (mode == Mode.RAW) {
                 handleRawConnection(localClient, remoteHost, remotePort, rewrittenHandshake, stats);
             } else {
-                handleZstdConnection(localClient, remoteHost, remotePort, level, compression, rewrittenHandshake, stats);
+                // 玩家在断开界面点了「改用离线身份进入」（正版身份保护的自助解除）：本次登录握手带上确认标记。
+                String display = displayAddress(remoteHost, remotePort, presentedHost, presentedPort);
+                if (PremiumGuardAck.takeClientArm(display)) {
+                    LOGGER.info("zstdnet: sending offline-identity confirmation to {}", display);
+                    rewrittenHandshake = rewriteHandshakeDestination(handshake, presentedHost, presentedPort, true);
+                }
+                handleZstdConnection(localClient, remoteHost, remotePort, presentedHost, presentedPort,
+                    level, compression, rewrittenHandshake, stats);
             }
         } catch (Exception e) {
             LOGGER.warn(
@@ -521,6 +556,8 @@ public final class LocalZstdNet {
         Socket localClient,
         String remoteHost,
         int remotePort,
+        String presentedHost,
+        int presentedPort,
         int level,
         CompressionOptions compression,
         byte[] firstPacket,
@@ -530,6 +567,11 @@ public final class LocalZstdNet {
         CompressionOptions options = compression == null ? CompressionOptions.none() : compression;
         // 下行解压用本端配置的同一本字典：服务端会回显客户端在上行“亮明”的字典（见 ServerProxyRuntime 协商）。
         byte[] clientDict = options.hasDictionary() ? options.dictionary() : null;
+        final String displayHost = presentedHost == null || presentedHost.isEmpty() ? remoteHost : presentedHost;
+        final int displayPort = presentedPort > 0 ? presentedPort : remotePort;
+        final String displayAddress = displayAddress(remoteHost, remotePort, presentedHost, presentedPort);
+        final ConnectionDiagnostics.Session session =
+            ConnectionDiagnostics.begin(displayAddress, remoteHost + ":" + remotePort, "ZSTD");
         try (Socket client = localClient; Socket upstream = new Socket()) {
             LOGGER.info(
                 "zstdnet: opening ZSTD upstream {} -> {}:{} level {}",
@@ -541,9 +583,11 @@ public final class LocalZstdNet {
             try {
                 upstream.connect(new InetSocketAddress(remoteHost, remotePort), 5000);
             } catch (IOException connectErr) {
-                // 后端拨号失败：给登录态客户端一个明确原因，而不是原版无原因的「连接中断」。
+                // 拨号失败：按异常类型给登录态客户端一个明确原因（拒绝 / 超时 / 域名解析失败），而不是原版无原因的「连接中断」。
                 LOGGER.warn("zstdnet: ZSTD upstream connect failed {}:{}: {}", remoteHost, remotePort, connectErr.toString());
-                LoginDisconnect.trySend(client.getOutputStream(), DISCONNECT_UNREACHABLE);
+                session.notice(CODE_UNREACHABLE, connectErr);
+                LoginDisconnect.trySendJson(client.getOutputStream(),
+                    unreachableMessage(displayAddress, connectErr, knownServerHint(displayHost, displayPort)));
                 return;
             }
             upstream.setTcpNoDelay(true);
@@ -583,7 +627,10 @@ public final class LocalZstdNet {
                     }
                     countedRawOut.flush();
                     StreamTransfer.copyAndFlush(client.getInputStream(), countedRawOut);
-                } catch (Exception ignored) {
+                    // 游戏客户端先关了连接（玩家退出 / 原版超时 / 收到踢出包后关闭）：先到先得地记下结局。
+                    session.end(ConnectionDiagnostics.Outcome.CLIENT_CLOSED, null);
+                } catch (Exception upErr) {
+                    LOGGER.debug("zstdnet: ZSTD upstream writer ended for {}: {}", displayAddress, upErr.toString());
                 } finally {
                     try {
                         upstream.shutdownOutput();
@@ -601,6 +648,7 @@ public final class LocalZstdNet {
             final MagicSniffingInputStream sniffer = new MagicSniffingInputStream(upstream.getInputStream());
             Future<?> downstreamWriter = WORKERS.submit(() -> {
                 OutputStream clientOut = null;
+                Exception downErr = null;
                 try (InputStream zstdIn = ZstdStreams.newDecompressor(
                     new CountingInputStream(sniffer, stats::addServerToClientZstd),
                     options,
@@ -619,27 +667,47 @@ public final class LocalZstdNet {
                     }
                     byte[] buf = new byte[16 * 1024];
                     int n;
+                    GuardCodeScanner guardScanner = new GuardCodeScanner();
                     while ((n = downstream.read(buf)) >= 0) {
                         if (n > 0) {
+                            // 登录阶段（尚未压缩 / 加密）的下行里若出现正版身份保护的错误码，记下来：断开界面据此显示
+                            // 「改用离线身份进入」按钮。只扫前 256KB，进入游戏后不再有任何开销。
+                            if (guardScanner.scan(buf, n)) {
+                                session.markGuardRejected();
+                            }
                             if (producedAny.compareAndSet(false, true)) {
                                 // 首个有效下行字节=握手已正常推进：撤掉登录期读超时，进入 play 阶段（play 下行可合法长时间空闲）。
                                 try {
                                     upstream.setSoTimeout(0);
                                 } catch (SocketException ignored) {
                                 }
+                                session.markEstablished();
+                                KnownZstdServers.recordSuccess(displayHost, displayPort);
                             }
                             clientOut.write(buf, 0, n);
                             clientOut.flush();
                         }
                     }
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    downErr = e;
                 } finally {
                     if (clientOut != null && !producedAny.get()) {
                         // 整条下行从未产出有效字节。按对端实际回了什么字节判别成因，给客户端一个不误导的原因。
                         // （sniffer 与 finally 在同一下行 worker 线程读写，无需跨线程同步。）
                         NoProduceReason reason =
                             classifyNoProduce(sniffer.rawSeen(), sniffer.firstBytes(), sniffer.firstLen());
-                        LoginDisconnect.trySend(clientOut, messageForNoProduce(reason));
+                        boolean timedOut = isTimeout(downErr);
+                        String code = noticeCodeFor(reason, timedOut);
+                        LOGGER.warn("zstdnet: ZSTD session to {} produced no data ({}, timedOut={}, rawSeen={}): {}",
+                            displayAddress, reason, timedOut, sniffer.rawSeen(), downErr == null ? "eof" : downErr.toString());
+                        session.notice(code, downErr);
+                        LoginDisconnect.trySendJson(clientOut, messageForNoProduce(reason, timedOut, displayAddress,
+                            knownServerHint(displayHost, displayPort), downErr));
+                    } else if (producedAny.get()) {
+                        session.end(ConnectionDiagnostics.classifyDownstreamEnd(downErr), downErr);
+                        if (downErr != null && ConnectionDiagnostics.isDecodeError(downErr)) {
+                            LOGGER.warn("zstdnet: ZSTD stream from {} is corrupt: {}", displayAddress, downErr.toString());
+                        }
                     }
                     try {
                         client.shutdownOutput();
@@ -677,16 +745,85 @@ public final class LocalZstdNet {
         return NoProduceReason.NO_BACKEND;
     }
 
-    /** 把失败模式映射到给客户端的断开文案。 */
-    private static String messageForNoProduce(NoProduceReason reason) {
+    /** 失败模式 → 错误码。NO_RESPONSE 再按「读超时（对方一直沉默）」与「对方立即断开」细分。 */
+    static String noticeCodeFor(NoProduceReason reason, boolean timedOut) {
         switch (reason) {
             case SERVER_DROPPED:
-                return DISCONNECT_SERVER_DROPPED;
+                return CODE_DROPPED;
             case NO_BACKEND:
-                return DISCONNECT_NO_BACKEND;
+                return CODE_NOT_ZSTD;
             case NO_RESPONSE:
             default:
-                return DISCONNECT_NO_RESPONSE;
+                return timedOut ? CODE_NO_RESPONSE : CODE_CLOSED;
+        }
+    }
+
+    /** 把失败模式映射到给客户端的断开文案（JSON 文本组件）。 */
+    static String messageForNoProduce(NoProduceReason reason, boolean timedOut, String address,
+                                      String knownHint, Throwable error) {
+        String detail = error == null ? null : ConnectionDiagnostics.describe(error);
+        switch (reason) {
+            case SERVER_DROPPED:
+                return noticeJson(CODE_DROPPED, "zstdnet.disconnect.dropped.title", "zstdnet.disconnect.dropped.body",
+                    new String[]{address}, knownHint, detail);
+            case NO_BACKEND:
+                // 对端确实回了非 zstd 数据：这里才允许说「不是 ZstdNet 服务器」。近期正常记录在此不适用（已有确凿反证）。
+                return noticeJson(CODE_NOT_ZSTD, "zstdnet.disconnect.not_zstd.title", "zstdnet.disconnect.not_zstd.body",
+                    new String[]{address}, null, detail);
+            case NO_RESPONSE:
+            default:
+                if (timedOut) {
+                    return noticeJson(CODE_NO_RESPONSE, "zstdnet.disconnect.no_response.title", "zstdnet.disconnect.no_response.body",
+                        new String[]{address, String.valueOf(LOGIN_RESPONSE_TIMEOUT_MS / 1000)}, knownHint, null);
+                }
+                return noticeJson(CODE_CLOSED, "zstdnet.disconnect.closed.title", "zstdnet.disconnect.closed.body",
+                    new String[]{address}, knownHint, detail);
+        }
+    }
+
+    /** 异常链上是否有 socket 读超时（可能被 zstd-jni 的解压流包过一层）。 */
+    static boolean isTimeout(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof SocketTimeoutException) {
+                return true;
+            }
+            if (cur == cur.getCause()) {
+                break;
+            }
+        }
+        return false;
+    }
+
+    /** 在下行前 256KB 里查找正版身份保护错误码（ASCII，跨缓冲区边界也能命中）。单线程使用。 */
+    static final class GuardCodeScanner {
+        private static final byte[] NEEDLE = PremiumGuardAck.GUARD_CODE.getBytes(StandardCharsets.US_ASCII);
+        private static final long LIMIT = 256 * 1024;
+        private final byte[] tail = new byte[NEEDLE.length - 1];
+        private int tailLen;
+        private long scanned;
+        private boolean found;
+
+        boolean scan(byte[] buf, int len) {
+            if (found || scanned >= LIMIT) {
+                return false;
+            }
+            scanned += len;
+            byte[] window = new byte[tailLen + len];
+            System.arraycopy(tail, 0, window, 0, tailLen);
+            System.arraycopy(buf, 0, window, tailLen, len);
+            outer:
+            for (int i = 0; i + NEEDLE.length <= window.length; i++) {
+                for (int j = 0; j < NEEDLE.length; j++) {
+                    if (window[i + j] != NEEDLE[j]) {
+                        continue outer;
+                    }
+                }
+                found = true;
+                return true;
+            }
+            tailLen = Math.min(tail.length, window.length);
+            System.arraycopy(window, window.length - tailLen, tail, 0, tailLen);
+            return false;
         }
     }
 
@@ -828,7 +965,18 @@ public final class LocalZstdNet {
         return nextState == null ? null : nextState.value();
     }
 
+    /** 本地代理对外展示的服务器地址（玩家填写的地址；缺省回落实际连接目标）。 */
+    static String displayAddress(String remoteHost, int remotePort, String presentedHost, int presentedPort) {
+        String host = presentedHost == null || presentedHost.isEmpty() ? remoteHost : presentedHost;
+        int port = presentedPort > 0 ? presentedPort : remotePort;
+        return host + ":" + port;
+    }
+
     private static byte[] rewriteHandshakeDestination(byte[] handshakePayload, String host, int port) {
+        return rewriteHandshakeDestination(handshakePayload, host, port, false);
+    }
+
+    private static byte[] rewriteHandshakeDestination(byte[] handshakePayload, String host, int port, boolean guardAck) {
         if (handshakePayload == null || handshakePayload.length == 0 || host == null || host.trim().isEmpty()) {
             return handshakePayload;
         }
@@ -866,6 +1014,9 @@ public final class LocalZstdNet {
         // advertise 区块引用缓存能力（服务端据此决定是否对下行启用 CRC）。默认开启 → 自动协商；与 xform 标记独立共存。
         if (clientCacheEnabled) {
             hostSuffix = hostSuffix + ChunkCacheHandshake.advertiseSuffix(ChunkCacheFormat.MAX_SUPPORTED_VERSION);
+        }
+        if (guardAck) {
+            hostSuffix = hostSuffix + PremiumGuardAck.handshakeSuffix();
         }
         byte[] hostBytes = (host + hostSuffix).getBytes(StandardCharsets.UTF_8);
         return ByteArrayOps.concat(

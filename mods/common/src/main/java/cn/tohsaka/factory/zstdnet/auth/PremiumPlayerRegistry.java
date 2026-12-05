@@ -86,6 +86,25 @@ public final class PremiumPlayerRegistry {
         }
     }
 
+    /** 删除该名的正版记录（玩家自助「改用离线身份」或管理员解除保护）；返回是否确有删除。 */
+    public static boolean forget(String name) {
+        return forget(defaultPath(), name);
+    }
+
+    static boolean forget(Path file, String name) {
+        if (name == null || name.trim().isEmpty()) {
+            return false;
+        }
+        synchronized (LOCK) {
+            Properties props = load(file);
+            if (props.remove(normalize(name)) == null) {
+                return false;
+            }
+            store(file, props);
+            return true;
+        }
+    }
+
     static UUID recordedUuid(Path file, String name) {
         if (name == null || name.trim().isEmpty()) {
             return null;

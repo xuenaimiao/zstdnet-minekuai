@@ -29,7 +29,9 @@ import cn.tohsaka.factory.zstdnet.proxy.ConnectTargets;
 import cn.tohsaka.factory.zstdnet.proxy.LocalZstdNet;
 import cn.tohsaka.factory.zstdnet.proxy.RawFallbackNotice;
 import cn.tohsaka.factory.zstdnet.proxy.ZstdProbe;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ServerAddress;
+import net.minecraft.client.multiplayer.ServerData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -63,10 +65,46 @@ public final class ConnectScreenHooks {
     }
 
     /**
+     * 最近一次连接的真实服务器地址 / 条目（断开界面「改用离线身份进入」按钮据此重连）。
+     * 1.16.5 的 {@link ServerAddress} 构造器私有、{@code fromString} 不认不带方括号的 IPv6，故主机 / 端口分开存。
+     */
+    private static volatile String lastHost;
+    private static volatile int lastPort;
+    private static volatile ServerData lastServerData;
+
+    public static String lastTargetHost() {
+        return lastHost;
+    }
+
+    public static int lastTargetPort() {
+        return lastPort;
+    }
+
+    public static ServerData lastServerData() {
+        return lastServerData;
+    }
+
+    /**
+     * 登记一次连接的真实目标。钩子在 {@code connect(ip, port)} 开头自动登记；ClientProxyPublisher 直接连本地代理时
+     * 钩子只看到 127.0.0.1，由它显式登记。本机地址（本地代理自身）不记。仅客户端主线程调用。
+     */
+    public static void rememberTarget(String host, int port, ServerData serverData) {
+        if (host == null || "127.0.0.1".equals(host) || "localhost".equals(host)) {
+            return;
+        }
+        lastServerData = serverData;
+        lastPort = port;
+        lastHost = host;
+    }
+
+    /**
      * 由 coremod 在 {@code ConnectingScreen.connect(ip, port)} 开头调用。
      * 返回一个可能改写过的 {@link ServerAddress}：若需接管则指向本地 zstd 代理，否则原样返回 (ip:port)。
      */
     public static ServerAddress interceptConnect(String ip, int port) {
+        // connect(ip,port) 拿不到 ServerData：ConnectingScreen(parent,mc,serverData) 构造器调用 connect 前已 setServerData，
+        // 取当前条目即可（仅作显示用；重连目标始终是这里的 ip:port）。
+        rememberTarget(ip, port, Minecraft.getInstance().getCurrentServerData());
         ServerAddress original = ServerAddress.fromString(ip + ":" + port);
         if (bypassing) {
             bypassing = false;

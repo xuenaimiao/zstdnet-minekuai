@@ -72,9 +72,12 @@ public final class DedicatedServerAutoPort {
         }
 
         AutoPortConfig config = loadConfig();
+        // auto_takeover 最终不生效时 MC 会自己绑这个端口；若「启动中提示」的提前监听恰好占着它，必须先让出来。
+        final int mcBindPort = normalizePort(server.getPort() > 0 ? server.getPort() : current.serverPort, DEFAULT_PUBLIC_PORT);
         if (!config.enabled) {
             DedicatedAutoPortState.clear();
             PremiumAuthState.disable();
+            ServerProxyRuntime.releaseEarlyEntryIfBoundTo(mcBindPort);
             return current;
         }
 
@@ -91,6 +94,7 @@ public final class DedicatedServerAutoPort {
 
         if (!config.autoTakeover) {
             DedicatedAutoPortState.clear();
+            ServerProxyRuntime.releaseEarlyEntryIfBoundTo(mcBindPort);
             DedicatedServerProperties rewritten = rewriteProperties(current, null, shouldForceCompressionThreshold, forceOfflineMode);
             if (rewritten == null) {
                 LOGGER.error("[zstdnet-server] failed to force dedicated compression threshold. Keeping current server.properties values.");
@@ -111,12 +115,14 @@ public final class DedicatedServerAutoPort {
         } catch (IllegalStateException e) {
             LOGGER.error("[zstdnet-server] auto takeover could not find a free backend port after reserving public port {}.", publicPort);
             DedicatedAutoPortState.clear();
+            ServerProxyRuntime.releaseEarlyEntryIfBoundTo(mcBindPort);
             return current;
         }
         DedicatedServerProperties rewritten = rewriteProperties(current, backendPort, shouldForceCompressionThreshold, forceOfflineMode);
         if (rewritten == null) {
             LOGGER.error("[zstdnet-server] auto takeover could not rewrite dedicated server properties. Falling back to manual mode.");
             DedicatedAutoPortState.clear();
+            ServerProxyRuntime.releaseEarlyEntryIfBoundTo(mcBindPort);
             return current;
         }
 
@@ -178,6 +184,7 @@ public final class DedicatedServerAutoPort {
                 ServerProxyConfigFile.readPremiumPassRealIp(),
                 ServerProxyConfigFile.readPremiumUuidGuard()
             );
+            PremiumAuthState.setGuardSelfService(ServerProxyConfigFile.readPremiumGuardSelfService());
             LOGGER.info("[zstdnet-server] built-in premium verification enabled (mode={}, uuid_guard={}, session_servers={}); backend forced to offline-mode in memory so zstd compression stays effective.",
                 strict ? "strict" : "lenient", PremiumAuthState.uuidGuardEnabled(), PremiumAuthState.sessionBaseUrls());
             return;

@@ -48,6 +48,8 @@ public final class PremiumAuthState {
     private static volatile List<String> sessionBaseUrls = DEFAULT_BASES;
     private static volatile boolean passRealIp;
     private static volatile boolean uuidGuard;
+    /** premium_uuid_guard_self_service：被正版身份保护拦下的玩家能否在断开界面自助「改用离线身份进入」。 */
+    private static volatile boolean guardSelfService = true;
 
     private PremiumAuthState() {
     }
@@ -164,6 +166,14 @@ public final class PremiumAuthState {
     }
 
     /** 正版身份保护（{@code premium_uuid_guard}）是否开启。 */
+    public static void setGuardSelfService(boolean enabled) {
+        guardSelfService = enabled;
+    }
+
+    public static boolean guardSelfServiceEnabled() {
+        return guardSelfService;
+    }
+
     public static boolean uuidGuardEnabled() {
         return uuidGuard;
     }

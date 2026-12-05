@@ -94,7 +94,13 @@ public final class ZstdProbe {
         /** TCP 通但限时内沉默（读超时）：无法断定，按不确定处理（维持 ZSTD，绝不据此回退）。 */
         AMBIGUOUS,
         /** TCP 连接失败（离线 / 拒绝 / 地址错）。 */
-        UNREACHABLE
+        UNREACHABLE,
+        /**
+         * TCP 通了，但压缩探测与原版 status 探测都被对端<b>一字节不回就断开</b>：典型是隧道 / 联机节点在线、
+         * 后面的游戏服务器没开（还在启动 / 已关闭 / 崩溃）。不是「没装 ZstdNet」，绝不回退原版直连；
+         * 维持 ZSTD 路径，由本地代理给出「服务器立即断开」的提示。
+         */
+        NOT_READY
     }
 
     private ZstdProbe() {
@@ -117,6 +123,8 @@ public final class ZstdProbe {
         } catch (Throwable ignored) {
         }
 
+        // 收到的原始字节数：catch 里据此区分「一字节没回就断开」与「回了非 zstd 数据」。
+        final long[] received = new long[1];
         try (Socket probe = new Socket()) {
             try {
                 probe.connect(new InetSocketAddress(host, port), connectTimeoutMs);
@@ -144,8 +152,26 @@ public final class ZstdProbe {
             PacketIo.writePacket(zstdOut, VarIntCodec.encode(0));
             zstdOut.flush();
 
-            InputStream zstdIn = ZstdStreams.newDecompressor(
-                probe.getInputStream(), CompressionOptions.none(), null);
+            InputStream counted = new java.io.FilterInputStream(probe.getInputStream()) {
+                @Override
+                public int read() throws java.io.IOException {
+                    int v = super.read();
+                    if (v >= 0) {
+                        received[0]++;
+                    }
+                    return v;
+                }
+
+                @Override
+                public int read(byte[] b, int off, int len) throws java.io.IOException {
+                    int n = super.read(b, off, len);
+                    if (n > 0) {
+                        received[0] += n;
+                    }
+                    return n;
+                }
+            };
+            InputStream zstdIn = ZstdStreams.newDecompressor(counted, CompressionOptions.none(), null);
             byte[] response = PacketIo.readPacket(zstdIn, MAX_STATUS_RESPONSE_BYTES);
             boolean ok = isStatusResponse(response);
             LOGGER.info("zstdnet: probe {}:{} -> {}", host, port, ok ? "ZSTD" : "NO_ZSTD (invalid response)");
@@ -158,9 +184,57 @@ public final class ZstdProbe {
                 LOGGER.info("zstdnet: probe {}:{} -> AMBIGUOUS (timed out waiting for response): {}", host, port, ex.toString());
                 return Result.AMBIGUOUS;
             }
-            // 已建连后拿到确凿负面信号（对端断开 / 复位 / 解压垃圾）：断定对端不说 ZSTD。
+            if (received[0] == 0L) {
+                // 对端一字节没回就断开：原版服（把压缩字节当垃圾后静默断开）和「隧道在、后面没开服」都长这样。
+                // 再发一次<b>原版</b> status 请求区分：原版服会正常回 MOTD；隧道后面没服务器则同样被立即断开。
+                Result plain = plainStatusProbe(host, port, connectTimeoutMs, readTimeoutMs);
+                LOGGER.info("zstdnet: probe {}:{} closed without data ({}); plain status probe -> {}", host, port, ex.toString(), plain);
+                return plain;
+            }
+            // 已建连后拿到确凿负面信号（回了非 zstd 字节 / 解压垃圾）：断定对端不说 ZSTD。
             LOGGER.info("zstdnet: probe {}:{} -> NO_ZSTD: {}", host, port, ex.toString());
             return Result.NO_ZSTD;
+        }
+    }
+
+    /**
+     * 原版（不压缩）status 探测：拿到合法 status 响应 → 对端是原版服（{@link Result#NO_ZSTD}，可安全回退直连）；
+     * 一字节没回就断开 → {@link Result#NOT_READY}；读超时 → {@link Result#AMBIGUOUS}；连不上 → {@link Result#UNREACHABLE}。
+     */
+    static Result plainStatusProbe(String host, int port, int connectTimeoutMs, int readTimeoutMs) {
+        try (Socket socket = new Socket()) {
+            try {
+                socket.connect(new InetSocketAddress(host, port), connectTimeoutMs);
+            } catch (Exception connectErr) {
+                return Result.UNREACHABLE;
+            }
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(readTimeoutMs);
+            OutputStream out = socket.getOutputStream();
+            byte[] hostBytes = host.getBytes(StandardCharsets.UTF_8);
+            byte[] handshakePayload = ByteArrayOps.concat(
+                VarIntCodec.encode(0),
+                VarIntCodec.encode(763),
+                VarIntCodec.encode(hostBytes.length),
+                hostBytes,
+                new byte[]{(byte) (port >>> 8), (byte) port},
+                VarIntCodec.encode(1)
+            );
+            PacketIo.writePacket(out, handshakePayload);
+            PacketIo.writePacket(out, VarIntCodec.encode(0));
+            out.flush();
+            InputStream in = socket.getInputStream();
+            int first = in.read();
+            if (first < 0) {
+                return Result.NOT_READY;
+            }
+            java.io.PushbackInputStream pushIn = new java.io.PushbackInputStream(in, 1);
+            pushIn.unread(first);
+            byte[] response = PacketIo.readPacket(pushIn, MAX_STATUS_RESPONSE_BYTES);
+            // 对端用原版协议回了数据（多半是合法 MOTD）：确认它在说原版协议、不是 ZstdNet。
+            return Result.NO_ZSTD;
+        } catch (Exception e) {
+            return isTimeout(e) ? Result.AMBIGUOUS : Result.NOT_READY;
         }
     }
 

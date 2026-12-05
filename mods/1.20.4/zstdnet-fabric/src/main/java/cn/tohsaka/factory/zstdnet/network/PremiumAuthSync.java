@@ -21,6 +21,7 @@
 
 package cn.tohsaka.factory.zstdnet.network;
 
+import cn.tohsaka.factory.zstdnet.proxy.ConnectionDiagnostics;
 import cn.tohsaka.factory.zstdnet.auth.MojangPremiumVerifier;
 import cn.tohsaka.factory.zstdnet.auth.MojangPremiumVerifier.VerifiedProfile;
 import cn.tohsaka.factory.zstdnet.auth.PremiumAuthProtocol;
@@ -226,9 +227,11 @@ public final class PremiumAuthSync {
                 // authlib 6.x（1.20.2+）把 joinServer 的首参由 GameProfile 换成了 UUID。
                 minecraft.getMinecraftSessionService().joinServer(
                     user.getProfileId(), user.getAccessToken(), serverId);
+                ConnectionDiagnostics.clearAuthFailure();
             } catch (Throwable t) {
-                // 离线启动器 / 无效会话：保持未验证，由服务端按策略处理（宽松=离线进服）。
-                LOGGER.debug("[zstdnet-client] premium joinServer failed (offline session?): {}", t.toString());
+                // 离线启动器 / 会话过期 / 验证服务器连不上：记下真实原因（WARN 日志 + 断开界面诊断行），
+                // 以前这里只打 DEBUG 就吞掉，服务端拒绝后玩家只能看到笼统的「正版验证失败」。仍由服务端按策略处理。
+                ConnectionDiagnostics.recordAuthFailure(t);
             } finally {
                 // 空应答：ServerboundCustomQueryAnswerPacket 的 payload 可为 null（线上写成「无负载」）。
                 connection.send(new ServerboundCustomQueryAnswerPacket(transactionId, null));
